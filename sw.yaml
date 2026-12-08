@@ -6,7 +6,7 @@
 # the Vulkan/GL libraries Isaac Sim needs. Its own /isaac-sim is never used.
 #
 # One-time setup (re-run when setup.py or the Isaac pins change):
-#   sw run --race --time 3:00:00 -- bash scripts/hyak/setup_env.sh
+#   sw run --race --time 6:00:00 -- bash scripts/hyak/setup_env.sh
 #
 # Then submit jobs. ALWAYS pass --race: it queues one copy per `defaults.targets` entry, and
 # the first to start cancels the rest.
