@@ -11,6 +11,11 @@ do not end the episode. Success is judged physically:
     completed: at the last step the pelvis is within `reach_thres` m of the reference end pose
                (the clip climbs up the ladder and back down to the ground)
     success  : completed and not fell
+    spawn_ejected: after the first step the pelvis is already more than `spawn_thres` m from the reference.
+               The robot got kicked during the first sim step. Which envs this hits depends on the seeded
+               per-env randomization. It also happens with the ladder noise off, and the reference start pose
+               does not overlap the ladder. It is an env artifact, not a policy failure, so
+               `policy_success_rate` leaves these episodes out.
 
 Usage:
     python scripts/record_rollout.py expert_dir=outputs/teachers/paper12/incl61.0_sp0.25
@@ -261,6 +266,8 @@ def main(cfg):
     final_err = np.linalg.norm(arr["ref_root_pos"][:, -1] - arr["robot_root_pos"][:, -1], axis=-1)
     completed = final_err < cfg.reach_thres
     success = completed & ~fell
+    spawn_ejected = np.linalg.norm(arr["robot_root_pos"][:, 0] - arr["ref_root_pos"][:, 0], axis=-1) > cfg.spawn_thres
+    valid = ~spawn_ejected
     peak_height = arr["robot_root_pos"][..., 2].max(1) - arr["robot_root_pos"][:, 0, 2]
     ref_peak_height = arr["ref_root_pos"][0, :, 2].max() - arr["ref_root_pos"][0, 0, 2]
     term_any = arr["terminations"].any(1)  # [N, K] would the training termination have fired
@@ -273,7 +280,9 @@ def main(cfg):
         "checkpoint": os.path.basename(cfg.checkpoint_path),
         "inclination_deg": incl, "rung_spacing": sp, "num_rollouts": int(N),
         "num_steps": int(arr["robot_root_pos"].shape[1]),
-        "success_rate": float(success.mean()), "fall_rate": float(fell.mean()), "completion_rate": float(completed.mean()),
+        "success_rate": float(success.mean()),
+        "spawn_ejected_rate": float(spawn_ejected.mean()),
+        "policy_success_rate": float(success[valid].mean()) if valid.any() else float("nan"), "fall_rate": float(fell.mean()), "completion_rate": float(completed.mean()),
         "mean_peak_climb_m": float(peak_height.mean()), "ref_peak_climb_m": float(ref_peak_height),
         "mean_keypoint_err_m": float(kp_err.mean()),
         "training_termination_rate": {k: float(term_any[:, i].mean()) for i, k in enumerate(term_keys)},
@@ -297,7 +306,7 @@ def main(cfg):
         contact_body_names=np.array(contact_sensor.body_names),
         ladder_names=np.array(ladder_names),
         ladder_size=ladder_size,                  # [8, 3] as spawned; ladder_pos/quat [N, T, 8, 3/4] env-local
-        fell=fell, fall_step=fall_step, completed=completed, success=success, final_root_err=final_err,
+        fell=fell, fall_step=fall_step, spawn_ejected=spawn_ejected, completed=completed, success=success, final_root_err=final_err,
         peak_climb=peak_height,
         keypoint_err=kp_err,
         summary=json.dumps(summary),

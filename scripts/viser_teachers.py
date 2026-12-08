@@ -45,10 +45,21 @@ class Rollouts:
         self.N, self.T = self.arr["robot_root_pos"].shape[:2]
         self.dt = float(self.arr["dt"])
         self.joint_names = [str(x) for x in self.arr["joint_names"]]
+        a = self.arr
+        if "spawn_ejected" not in a:  # older recordings: same rule as record_rollout.py (spawn_thres=0.05)
+            a["spawn_ejected"] = np.linalg.norm(a["robot_root_pos"][:, 0] - a["ref_root_pos"][:, 0], axis=-1) > 0.05
+        valid = ~a["spawn_ejected"]
+        s = self.summary
+        s["spawn_ejected_rate"] = float(a["spawn_ejected"].mean())
+        s["policy_success_rate"] = float(a["success"][valid].mean()) if valid.any() else float("nan")
+        s["policy_fall_rate"] = float(a["fell"][valid].mean()) if valid.any() else float("nan")
+        s["median_keypoint_err_m"] = float(np.median(a["keypoint_err"][valid])) if valid.any() else float("nan")
 
     def label(self, i: int) -> str:
         a = self.arr
-        if a["success"][i]:
+        if a["spawn_ejected"][i]:
+            tag = "spawn-ejected (kicked in first sim step)"
+        elif a["success"][i]:
             tag = "success"
         elif a["fell"][i]:
             tag = f"FELL @ {a['fall_step'][i] * self.dt:.1f}s"
@@ -246,15 +257,16 @@ class Viewer:
     # ---- labels
     def _expert_label(self, name):
         s = self.rolls[name].summary
-        return f"{name}  ({s['success_rate'] * 100:.0f}% success)"
+        return f"{name}  ({s['policy_success_rate'] * 100:.0f}% success)"
 
     def _table_md(self):
-        rows = ["| expert | success | fell | kp err |", "|---|---|---|---|"]
+        rows = ["| expert | success | fell | ejected | kp err |", "|---|---|---|---|---|"]
         for n, r in self.rolls.items():
             s = r.summary
-            rows.append(f"| {n} | {s['success_rate'] * 100:.0f}% | {s['fall_rate'] * 100:.0f}% | "
-                        f"{s['mean_keypoint_err_m'] * 100:.1f} cm |")
-        return "\n".join(rows)
+            rows.append(f"| {n} | {s['policy_success_rate'] * 100:.0f}% | {s['policy_fall_rate'] * 100:.0f}% | "
+                        f"{s['spawn_ejected_rate'] * 100:.0f}% | {s['median_keypoint_err_m'] * 100:.1f} cm |")
+        return ("\n".join(rows) + "\n\nsuccess / fell exclude spawn-ejected episodes; kp err = median over "
+                "frames of the mean keypoint error")
 
     # ---- selection
     @property
@@ -267,10 +279,11 @@ class Viewer:
         s = r.summary
         self.g_summary.content = (
             f"**{r.name}**: incl {s['inclination_deg']}°, rung spacing {s['rung_spacing']} m, `{s['checkpoint']}`  \n"
-            f"success **{s['success_rate'] * 100:.0f}%** ({s['num_rollouts']} rollouts), fell "
-            f"{s['fall_rate'] * 100:.0f}%, completed {s['completion_rate'] * 100:.0f}%  \n"
+            f"success **{s['policy_success_rate'] * 100:.0f}%**, fell {s['policy_fall_rate'] * 100:.0f}% "
+            f"(of {s['num_rollouts']} rollouts, excluding {s['spawn_ejected_rate'] * 100:.0f}% spawn-ejected); "
+            f"raw success {s['success_rate'] * 100:.0f}%  \n"
             f"peak climb {s['mean_peak_climb_m']:.2f} m (ref {s['ref_peak_climb_m']:.2f} m), "
-            f"mean keypoint err {s['mean_keypoint_err_m'] * 100:.1f} cm"
+            f"median keypoint err {s['median_keypoint_err_m'] * 100:.1f} cm"
         )
         self.g_rollout.options = [r.label(i) for i in range(r.N)]
         self.g_rollout.value = self.g_rollout.options[0]
@@ -390,7 +403,7 @@ def main():
 
     rolls = load_all(args.root, args.name)
     print(f"loaded {len(rolls)} experts: " + ", ".join(
-        f"{n} {r.summary['success_rate'] * 100:.0f}%" for n, r in rolls.items()))
+        f"{n} {r.summary['policy_success_rate'] * 100:.0f}%" for n, r in rolls.items()))
     if args.check:
         contact_check(rolls, args.check_force, args.check_stride, args.check_rollouts)
         return

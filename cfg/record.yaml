@@ -17,6 +17,7 @@ render_steps: [0, 200, 400]   # npz frame indices to render
 fall_z_thres: 0.3          # fell if pelvis drops this far below the reference pelvis
 ground_z_thres: 0.35       # ... or if the pelvis is this close to the ground
 reach_thres: 0.3           # completed the clip if the final pelvis error is below this
+spawn_thres: 0.05         # spawn-ejected if the pelvis is this far from the reference after the first step
 out_name: rollout.npz
 
 task:
