@@ -268,7 +268,7 @@ def main():
         raise SystemExit(f"no {args.name} under {args.root}/*/ -- run scripts/record_failures.py first")
     data = {os.path.basename(os.path.dirname(os.path.abspath(p))): Failures(p) for p in paths}
     for n, f in data.items():
-        print(f"{n}: {f.N} failures, {f.T} frames, per mode: "
+        print(f"{n}: {f.N} rollouts ({int(f.a['fell'].sum())} fell), {f.T} frames, falls per mode: "
               + ", ".join(f"{m} {s['fell_after_perturb']}/{s['valid']}" for m, s in f.summary["per_mode"].items()))
 
     import viser
