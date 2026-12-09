@@ -12,6 +12,8 @@ expert_dir: outputs/teachers/paper12/incl57.0_sp0.25
 out_dir: null              # null = outputs/safefall/<expert name>; failures.npz is written here
 out_name: failures.npz
 num_failures: 50           # stop once this many perturbation-induced falls are collected
+keep_all: false            # true = one batch of task.num_envs, save every rollout unfiltered (ignores the two below)
+num_recoveries: 15         # ... and this many perturbed rollouts that did not fall (spread over the modes)
 max_batches: 8             # give up after this many batches of task.num_envs rollouts
 seed: 0
 

@@ -26,6 +26,10 @@ Rollouts run for the whole clip with no reset, as in record_rollout.py, and use 
 (the pelvis drops fall_z_thres below the reference, or gets below ground_z_thres). A rollout counts as a
 perturbation-induced failure if it falls after its first perturbation, did not fall before it, and was
 not spawn-ejected. Batches of task.num_envs rollouts are run until num_failures failures are collected.
+num_recoveries perturbed rollouts that did NOT fall are kept too (spread over the modes, `fell` = False),
+as contrast for the viewer and as negatives for a fall predictor.
+keep_all=true instead runs one batch and saves every rollout unfiltered (fell or not, spawn-ejected or not),
+with the per-rollout flags fell / perturbation_failure / fell_before_perturb / spawn_ejected.
 Only failures are saved, plus the success/fall counts of every mode.
 
 Usage:
@@ -234,7 +238,7 @@ def main(cfg):
     gen.manual_seed(int(cfg.seed))
     keep = {}           # key -> list of [n_fail, ...] arrays
     stats = {m: {"rollouts": 0, "valid": 0, "fell_after_perturb": 0, "fell_before_perturb": 0} for m in MODES}
-    n_fail = 0
+    n_fail = n_rec = 0
     all_slip_dv1, all_slip_slide = [], []
 
     for batch in range(cfg.max_batches):
@@ -300,7 +304,7 @@ def main(cfg):
         # ground impact: first frame after the perturbation where a non-foot link origin is below impact_z
         low = (arr["body_pos"][..., non_foot, 2] < cfg.impact_z).any(-1)  # [N, T]
         low &= np.arange(low.shape[1])[None] >= first[:, None]
-        impact_step = np.where(low.any(1), low.argmax(1), -1)
+        impact_step = np.where(fell & low.any(1), low.argmax(1), -1)
         mode = pert.mode.cpu().numpy()
         # slip check: horizontal foot velocity change over the slip step (frame s vs s-1; friction already acts
         # during those 4 physics substeps) and how far the foot slid horizontally in the 0.2 s after the slip
@@ -321,7 +325,19 @@ def main(cfg):
             stats[m]["fell_after_perturb"] += int((sel & failure).sum())
             stats[m]["fell_before_perturb"] += int((sel & fell_before & ~spawn_ejected).sum())
 
-        idx = np.nonzero(failure)[0][: cfg.num_failures - n_fail]
+        fail_idx = np.nonzero(failure)[0][: cfg.num_failures - n_fail]
+        # recoveries: perturbed (slip actually applied if scheduled), no fall, not spawn-ejected; round-robin over modes
+        slip_ok = (pert.slip_due.cpu().numpy() < 0) | (pert.slip_step.cpu().numpy() >= 0)
+        rec = ~fell & ~spawn_ejected & slip_ok
+        per_mode = [list(np.nonzero(rec & (mode == k))[0]) for k in range(len(MODES))]
+        rec_idx = []
+        while len(rec_idx) < cfg.num_recoveries - n_rec and any(per_mode):
+            for lst in per_mode:
+                if lst and len(rec_idx) < cfg.num_recoveries - n_rec:
+                    rec_idx.append(lst.pop(0))
+        idx = np.concatenate([fail_idx, np.array(rec_idx, dtype=np.int64)])
+        if cfg.keep_all:  # no filtering: every rollout of the (single) batch, whatever its outcome
+            idx = np.arange(N)
         extra = {
             "fall_step": fall_step, "impact_step": impact_step, "perturb_mode": mode,
             "push_step": pert.push_step.cpu().numpy(), "push_dv_body": pert.push_dv_b.cpu().numpy(),
@@ -331,29 +347,34 @@ def main(cfg):
             "final_root_err": np.linalg.norm(arr["ref_root_pos"][:, -1] - arr["robot_root_pos"][:, -1], axis=-1),
             "keypoint_err": np.linalg.norm(arr["robot_keypoints"] - arr["ref_keypoints"], axis=-1).mean(-1),
             "batch": np.full(N, batch), "env_id": np.arange(N),
+            "spawn_ejected": spawn_ejected, "fell_before_perturb": fell_before, "perturbation_failure": failure,
         }
         for k, v in {**arr, **extra}.items():
             keep.setdefault(k, []).append(v[idx])
-        n_fail += len(idx)
+        keep.setdefault("fell", []).append(fell[idx])
+        n_fail += len(fail_idx)
+        n_rec += len(rec_idx)
         print(f"[record_failures] batch {batch}: {int(failure.sum())} perturbation-induced falls "
-              f"of {N} rollouts (kept {len(idx)}, total {n_fail}/{cfg.num_failures}); "
+              f"of {N} rollouts (kept {len(fail_idx)}, total {n_fail}/{cfg.num_failures}; recoveries {n_rec}/{cfg.num_recoveries}); "
               f"stats so far {json.dumps(stats)}")
-        if n_fail >= cfg.num_failures:
+        if cfg.keep_all or (n_fail >= cfg.num_failures and n_rec >= cfg.num_recoveries):
             break
 
     out = {k: np.concatenate(v, 0) for k, v in keep.items()}
+    if cfg.keep_all:
+        n_fail, n_rec = int(out["perturbation_failure"].sum()), int((~out["fell"]).sum())
     summary = {
         "expert": expert, "checkpoint": os.path.basename(cfg.checkpoint_path),
         "inclination_deg": float(cfg.task.command.ladder_config.inclination_deg),
         "rung_spacing": float(cfg.task.command.ladder_config.rung_spacing),
-        "num_failures": int(n_fail), "num_rollouts": int(sum(s["rollouts"] for s in stats.values())),
+        "num_failures": int(n_fail), "num_recoveries": int(n_rec), "num_rollouts": int(sum(s["rollouts"] for s in stats.values())),
         "num_steps": int(T - 1), "perturb": OmegaConf.to_container(cfg.perturb), "window_steps": list(window),
         "per_mode": {m: {**s, "failure_rate": s["fell_after_perturb"] / max(s["valid"], 1)} for m, s in stats.items()},
         # over all (not only failed) rollouts with a slip
         "slip_dv_after_one_step_median_mps": float(np.nanmedian(np.concatenate(all_slip_dv1))),
         "slip_slide_0.2s_median_m": float(np.nanmedian(np.concatenate(all_slip_slide))),
         "slip_slide_0.2s_p90_m": float(np.nanpercentile(np.concatenate(all_slip_slide), 90)),
-        "impact_found_frac": float((out["impact_step"] >= 0).mean()) if n_fail else None,
+        "impact_found_frac": float((out["impact_step"][out["fell"]] >= 0).mean()) if n_fail else None,
         "fall_rule": {"fall_z_thres": cfg.fall_z_thres, "ground_z_thres": cfg.ground_z_thres,
                       "impact_z": cfg.impact_z},
     }

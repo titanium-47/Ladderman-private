@@ -7,7 +7,7 @@ Shows the perturbed policy robot, the reference ghost, the ladder (poses read ba
 perturbations: a red arrow at the pelvis for the push (its velocity change, 1 m = 1 m/s), shown for
 `--arrow-s` seconds, and an orange arrow at the slipping foot, with the foot drawn as an orange sphere
 while its friction is lowered. The info panel gives the SafeFall phase label of the current frame, with
-T = ground impact: safe (t <= 2T/3), ambiguous (masked from the loss), falling (t > T - 100 ms).
+T = ground impact (recovered rollouts are all safe): safe (t <= 2T/3), ambiguous (masked from the loss), falling (t > T - 100 ms).
 Needs only `pip install viser yourdfpy`.
 """
 from __future__ import annotations
@@ -38,6 +38,8 @@ class Failures:
         self.a = {k: d[k] for k in d.files if k != "summary"}
         a = self.a
         self.N, self.T = a["robot_root_pos"].shape[:2]
+        if "fell" not in a:  # older files hold failures only
+            a["fell"] = np.ones(self.N, bool)
         self.dt = float(a["dt"])
         self.modes = [str(m) for m in a["modes"]]
         self.joint_names = [str(x) for x in a["joint_names"]]
@@ -48,7 +50,9 @@ class Failures:
         self.friction_steps = int(round(p["slip_friction_s"] / self.dt)) if p.get("slip_friction") is not None else 0
 
     def impact(self, i):
-        """Ground-impact frame T of rollout i (falls back to the fall frame if no impact was found)."""
+        """Ground-impact frame T of rollout i (the fall frame if no impact was found; -1 = did not fall)."""
+        if not self.a["fell"][i]:
+            return -1
         s = int(self.a["impact_step"][i])
         return s if s >= 0 else int(self.a["fall_step"][i])
 
@@ -58,11 +62,21 @@ class Failures:
 
     def label(self, i):
         a = self.a
+        note = ""
+        if "spawn_ejected" in a and a["spawn_ejected"][i]:
+            note = " [spawn-ejected]"
+        elif "fell_before_perturb" in a and a["fell_before_perturb"][i]:
+            note = " [fell BEFORE perturbation]"
+        if not a["fell"][i]:
+            return (f"{i:02d}: {self.modes[a['perturb_mode'][i]]:9s} perturb {self.first_perturb(i) * self.dt:4.1f}s, "
+                    f"RECOVERED (no fall){note}")
         return (f"{i:02d}: {self.modes[a['perturb_mode'][i]]:9s} perturb {self.first_perturb(i) * self.dt:4.1f}s, "
-                f"fell {a['fall_step'][i] * self.dt:4.1f}s, impact {self.impact(i) * self.dt:4.1f}s")
+                f"fell {a['fall_step'][i] * self.dt:4.1f}s, impact {self.impact(i) * self.dt:4.1f}s{note}")
 
     def phase(self, i, t):
         T = self.impact(i)
+        if T < 0:
+            return "safe (recovered rollout)"
         if t <= 2 * T / 3:
             return "safe"
         if t <= T - round(0.1 / self.dt):
@@ -91,6 +105,7 @@ class Viewer:
         gui = server.gui
         with gui.add_folder("Dataset"):
             self.g_set = gui.add_dropdown("expert", list(data.keys()))
+            self.g_filter = gui.add_dropdown("show", ["all", "fell", "recovered"])
             self.g_traj = gui.add_dropdown("trajectory", ["00"])
             self.g_summary = gui.add_markdown("")
         with gui.add_folder("Playback"):
@@ -110,10 +125,11 @@ class Viewer:
             self.g_table = gui.add_markdown("")
 
         self.g_set.on_update(lambda _: self.select_set())
+        self.g_filter.on_update(lambda _: self.fill_traj())
         self.g_traj.on_update(lambda _: self.select_traj())
         self.g_t.on_update(lambda _: self.draw())
         b_pert.on_click(lambda _: self._jump(self.cur.first_perturb(self.i)))
-        b_imp.on_click(lambda _: self._jump(self.cur.impact(self.i)))
+        b_imp.on_click(lambda _: self._jump(self.cur.impact(self.i)) if self.cur.impact(self.i) >= 0 else None)
         for g in (self.g_show_ref, self.g_show_path, self.g_show_pert, self.g_show_kp):
             g.on_update(lambda _: self.apply_visibility())
         self.select_set()
@@ -134,7 +150,8 @@ class Viewer:
         p = s["perturb"]
         self.g_summary.content = (
             f"**{s['expert']}** (`{s['checkpoint']}`): incl {s['inclination_deg']}°, spacing {s['rung_spacing']} m  \n"
-            f"{s['num_failures']} failures from {s['num_rollouts']} perturbed rollouts: "
+            f"{s['num_failures']} failures + {s.get('num_recoveries', 0)} recovered rollouts "
+            f"(of {s['num_rollouts']} perturbed): "
             + ", ".join(f"{m} {c}" for m, c in counts.items()) + "  \n"
             f"push dv_x {p['push_vx']}, dv_y {p['push_vy']} m/s; slip {p['slip_speed']} m/s held "
             f"{p['slip_hold_steps']} steps, foot mu {p.get('slip_friction')} for {p.get('slip_friction_s')} s  \n"
@@ -144,9 +161,14 @@ class Viewer:
             rows.append(f"| {m} | {st['valid']} | {st['fell_after_perturb']} | {st['failure_rate'] * 100:.0f}% | "
                         f"{st['fell_before_perturb']} |")
         self.g_table.content = "\n".join(rows) + "\n\n(excluding spawn-ejected rollouts)"
-        self.g_traj.options = [f.label(i) for i in range(f.N)]
-        self.g_traj.value = self.g_traj.options[0]
         self.g_t.max = f.T - 1
+        self.fill_traj()
+
+    def fill_traj(self):
+        f, want = self.cur, self.g_filter.value
+        ids = [i for i in range(f.N) if want == "all" or (want == "fell") == bool(f.a["fell"][i])] or list(range(f.N))
+        self.g_traj.options = [f.label(i) for i in ids]
+        self.g_traj.value = self.g_traj.options[0]
         self.select_traj()
 
     def select_traj(self):
@@ -225,7 +247,9 @@ class Viewer:
             f = self.cur
             if self.g_play.value:
                 start = max(0, f.first_perturb(self.i) - int(1.0 / f.dt)) if self.g_from.value else 0
-                end = min(f.T - 1, f.impact(self.i) + int(1.5 / f.dt)) if self.g_from.value else f.T - 1
+                imp = f.impact(self.i)
+                last = imp + int(1.5 / f.dt) if imp >= 0 else f.first_perturb(self.i) + int(4.0 / f.dt)
+                end = min(f.T - 1, last) if self.g_from.value else f.T - 1
                 t = int(self.g_t.value) + 1
                 self.g_t.value = start if t > end or t < start else t
             time.sleep(f.dt / max(self.g_speed.value, 1e-3))
