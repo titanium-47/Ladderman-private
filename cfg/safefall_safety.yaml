@@ -45,6 +45,7 @@ perturb:                     # same as record_failures.yaml (the dataset the pre
   torque_off_s: null
   push_vx: [-2.0, 2.0]
   push_vy: [-1.0, 1.0]
+  push_speed: null
   slip_speed: 1.0
   slip_hold_steps: 5
   slip_friction: 0.05

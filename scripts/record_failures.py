@@ -96,6 +96,22 @@ class _Drop(list):
         pass
 
 
+def sample_push_dv(p, n, gen, dev):
+    """Push velocity changes [n, 3] in the robot heading frame (x forward, y left).
+
+    p.push_speed = [lo, hi]: |dv| ~ U[lo, hi] in a uniformly random horizontal direction.
+    p.push_speed = null: dv_x ~ U(push_vx), dv_y ~ U(push_vy) independently (|dv| can be ~0).
+    """
+    sp = p.get("push_speed", None)
+    if sp is not None:
+        mag = sp[0] + torch.rand(n, generator=gen, device=dev) * (sp[1] - sp[0])
+        ang = torch.rand(n, generator=gen, device=dev) * 2 * torch.pi
+        return torch.stack([mag * ang.cos(), mag * ang.sin(), torch.zeros(n, device=dev)], -1)
+    u = torch.rand(n, 2, generator=gen, device=dev)
+    return torch.stack([p.push_vx[0] + u[:, 0] * (p.push_vx[1] - p.push_vx[0]),
+                        p.push_vy[0] + u[:, 1] * (p.push_vy[1] - p.push_vy[0]), torch.zeros(n, device=dev)], -1)
+
+
 class Perturber:
     """Samples and applies the SafeFall push / foot-slip perturbations for one batch of rollouts."""
 
@@ -118,11 +134,7 @@ class Perturber:
             if off_s is not None else torch.full_like(self.torque_off_step, -1)
         self.push_step = torch.where(has_push, first, -1)
         self.slip_due = torch.where(has_slip, torch.where(has_push, first + gap, first), -1)
-        u = torch.rand(N, 2, generator=gen, device=dev)
-        self.push_dv_b = torch.stack([
-            p.push_vx[0] + u[:, 0] * (p.push_vx[1] - p.push_vx[0]),
-            p.push_vy[0] + u[:, 1] * (p.push_vy[1] - p.push_vy[0]),
-            torch.zeros(N, device=dev)], -1)
+        self.push_dv_b = sample_push_dv(p, N, gen, dev)
         ang = torch.rand(N, generator=gen, device=dev) * 2 * torch.pi
         speed = torch.full((N,), float(p.slip_speed), device=dev)
         if p.get("push_slip_slip_speed", None) is not None:  # push_slip rollouts can use a stronger slip

@@ -178,20 +178,24 @@ class LabelViewer(Viewer):
 
 def main():
     ap = argparse.ArgumentParser()
-    ap.add_argument("--file", default=os.path.join(REPO_ROOT, "outputs/safefall_labels/incl57.0_sp0.25/failures.npz"))
+    ap.add_argument("--file", nargs="+",
+                    default=[os.path.join(REPO_ROOT, "outputs/safefall_labels/incl57.0_sp0.25/failures.npz")],
+                    help="one or more failures.npz; each is a dataset in the dropdown, named by its folder")
     ap.add_argument("--predictor", default=None, help="predictor.pt: also show P(fall) and the first flag")
     ap.add_argument("--port", type=int, default=8080)
     ap.add_argument("--arrow-s", type=float, default=0.5)
     args = ap.parse_args()
-    name = os.path.basename(os.path.dirname(os.path.abspath(args.file)))
-    f = LabeledFailures(args.file, args.predictor)
-    n = {c: int((f.cls == c).sum()) for c in CLASSES}
-    print(f"{name}: {f.N} rollouts ({int(f.a['fell'].sum())} fell), {f.T} frames, frames per class {n}")
-    for i in range(f.N):
-        print(" ", f.label(i))
+    data = {}
+    for path in args.file:
+        name = os.path.basename(os.path.dirname(os.path.abspath(path)))
+        f = data[name] = LabeledFailures(path, args.predictor)
+        n = {c: int((f.cls == c).sum()) for c in CLASSES}
+        print(f"{name}: {f.N} rollouts ({int(f.a['fell'].sum())} fell), {f.T} frames, frames per class {n}")
+        for i in range(f.N):
+            print(" ", f.label(i))
     import viser
     server = viser.ViserServer(port=args.port)
-    LabelViewer(server, {name: f}, args.arrow_s).run()
+    LabelViewer(server, data, args.arrow_s).run()
 
 
 if __name__ == "__main__":

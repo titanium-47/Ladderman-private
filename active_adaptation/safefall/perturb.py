@@ -3,7 +3,7 @@ from __future__ import annotations
 
 import torch
 
-from scripts.record_failures import MODES, Perturber
+from scripts.record_failures import MODES, Perturber, sample_push_dv
 
 
 class OnlinePerturber(Perturber):
@@ -43,11 +43,7 @@ class OnlinePerturber(Perturber):
         self.mode[env_ids] = mode
         self.push_step[env_ids] = torch.where(has_push, first, -1)
         self.slip_due[env_ids] = torch.where(has_slip, torch.where(has_push, first + gap, first), -1)
-        u = torch.rand(n, 2, generator=g, device=dev)
-        self.push_dv_b[env_ids] = torch.stack([
-            p.push_vx[0] + u[:, 0] * (p.push_vx[1] - p.push_vx[0]),
-            p.push_vy[0] + u[:, 1] * (p.push_vy[1] - p.push_vy[0]),
-            torch.zeros(n, device=dev)], -1)
+        self.push_dv_b[env_ids] = sample_push_dv(p, n, g, dev)
         ang = torch.rand(n, generator=g, device=dev) * 2 * torch.pi
         speed = torch.full((n,), float(p.slip_speed), device=dev)
         if p.get("push_slip_slip_speed", None) is not None:

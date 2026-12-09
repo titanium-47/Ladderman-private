@@ -161,7 +161,7 @@ class Viewer:
             f"{s['num_failures']} failures + {s.get('num_recoveries', 0)} recovered rollouts "
             f"(of {s['num_rollouts']} perturbed): "
             + ", ".join(f"{m} {c}" for m, c in counts.items()) + "  \n"
-            f"modes {p['modes']} over the {p.get('window', 'ladder')} window; push dv_x {p['push_vx']}, dv_y {p['push_vy']} m/s; slip {p['slip_speed']} m/s "
+            f"modes {p['modes']} over the {p.get('window', 'ladder')} window; " + (f"push |dv| U{p['push_speed']} m/s, random direction" if p.get('push_speed') else f"push dv_x {p['push_vx']}, dv_y {p['push_vy']} m/s") + f"; slip-push gap <= {p.get('push_slip_max_gap_s')} s; slip {p['slip_speed']} m/s "
             f"({p.get('push_slip_slip_speed') or p['slip_speed']} m/s in push_slip) held "
             f"{p['slip_hold_steps']} steps, foot mu {p.get('slip_friction')} for {p.get('slip_friction_s')} s  \n"
             f"slip: median foot slide in 0.2 s {s.get('slip_slide_0.2s_median_m', float('nan')) * 100:.1f} cm")

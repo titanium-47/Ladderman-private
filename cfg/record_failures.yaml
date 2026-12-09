@@ -27,6 +27,7 @@ perturb:
   # "External force": velocity perturbation of the torso (pelvis root), in the robot heading frame.
   push_vx: [-2.0, 2.0]             # m/s, forward(+, toward the ladder)/backward
   push_vy: [-1.0, 1.0]             # m/s, lateral
+  push_speed: null                 # [lo, hi] m/s: |dv| ~ U[lo, hi] in a random horizontal direction (overrides push_vx/vy)
   # "Foot slip": 1 m/s horizontal velocity perturbation in a random direction to the stance foot.
   slip_speed: 1.0                  # m/s
   slip_hold_steps: 5               # re-impose the slip velocity for this many control steps (5 = 0.1 s; 1 = one-shot kick)
