@@ -16,7 +16,8 @@ algo_name: ppo               # ppo | flashsac | expert (no learning: the expert 
 seed: 0
 total_env_steps: 200_000_000 # env steps (all envs, expert phase included)
 max_hours: 23.0              # stop (and save) after this long
-save_every_s: 900
+save_every_s: 900            # overwrite latest_a.pt / latest_b.pt (alternating) this often
+snapshot_every_steps: 5.0e7  # also keep a policy_<k>M.pt snapshot this often (env steps)
 log_every_s: 60
 wandb_mode: online           # online | offline | disabled (online needs WANDB_API_KEY)
 

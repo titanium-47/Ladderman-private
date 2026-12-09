@@ -9,7 +9,10 @@ complete 40-step safety episodes.
     python scripts/safefall/train_safety.py algo_name=expert predictor_path=<predictor.pt> total_env_steps=2e6
         # baseline: the expert keeps control after the detection (what happens without SafeFall)
 
-Outputs (out_dir): latest.pt (resumable; the run resumes from it), policy_<k>.pt snapshots, metrics.jsonl.
+Outputs (out_dir): latest_a.pt / latest_b.pt (resumable: the run resumes from the newer readable one; older runs
+wrote latest.pt, which is also considered), policy_<k>.pt snapshots every snapshot_every_steps, metrics.jsonl.
+Checkpoints are overwritten in place, alternating between the two files, so a run creates almost no new files
+(the group /gscratch file quota can be full, and creating a file then fails). A failed save is logged, not fatal.
 """
 import json
 import os
@@ -125,12 +128,26 @@ def main(cfg):
         raise ValueError(algo_name)
 
     step0, wall0 = 0, 0.0
-    latest = os.path.join(out_dir, "latest.pt")
-    if os.path.exists(latest) and algo is not None:
-        sd = torch.load(latest, map_location=dev, weights_only=False)
+    slots = [os.path.join(out_dir, f) for f in ("latest_a.pt", "latest_b.pt")]
+    best = None
+    for path in slots + [os.path.join(out_dir, "latest.pt")]:
+        if algo is None or not os.path.exists(path):
+            continue
+        try:
+            sd = torch.load(path, map_location=dev, weights_only=False)
+        except Exception as e:  # e.g. a save interrupted by preemption
+            print(f"[safefall] cannot read {path}: {e}")
+            continue
+        if best is None or sd["step"] > best[1]["step"]:
+            best = (path, sd)
+    if best is not None:
+        latest, sd = best
         algo.load_state_dict(sd["algo"])
         step0, wall0 = sd["step"], sd.get("wall", 0.0)
-        print(f"[safefall] resumed from {latest} at env step {step0}")
+        print(f"[safefall] resumed from {latest} at loop step {step0} ({step0 * N / 1e6:.0f}M env steps)")
+        del sd, best
+    save_count = [0]
+    last_snapshot = [step0 * N]
 
     wandb_run = None
     if cfg.wandb_mode != "disabled":
@@ -155,10 +172,19 @@ def main(cfg):
         sd = {"algo": algo.state_dict(), "step": step, "wall": wall, "algo_name": algo_name,
               "cfg": OmegaConf.to_container(cfg), "act_scale": scale, "act_lo": senv.act_lo, "act_hi": senv.act_hi,
               "actor_dim": Da, "critic_dim": Dc, "action_dim": A, "predictor_path": predictor_path}
-        torch.save(sd, latest + ".tmp")
-        os.replace(latest + ".tmp", latest)
-        if tag is not None:
-            torch.save(sd, os.path.join(out_dir, f"policy_{tag}.pt"))
+        path = slots[save_count[0] % 2]  # alternate, so one readable checkpoint survives a failed / cut write
+        save_count[0] += 1
+        try:
+            torch.save(sd, path)
+        except Exception as e:
+            print(f"[safefall] WARNING: checkpoint save to {path} failed: {e}")
+            return
+        if tag is not None and (tag == "final" or step * N - last_snapshot[0] >= float(cfg.snapshot_every_steps)):
+            try:
+                torch.save(sd, os.path.join(out_dir, f"policy_{tag}.pt"))
+                last_snapshot[0] = step * N
+            except Exception as e:
+                print(f"[safefall] WARNING: snapshot policy_{tag}.pt failed: {e}")
 
     buf = EpisodeBuffer(N, L, Da, Dc, A, dev)
     pending = []         # complete episodes not consumed yet (PPO)
@@ -254,7 +280,7 @@ def main(cfg):
     log_f.close()
     if wandb_run is not None:
         wandb_run.finish()
-    print(f"[safefall] done, saved {latest}")
+    print(f"[safefall] done, saved {slots}")
     sys.stdout.flush()
     os._exit(0)
 
