@@ -13,6 +13,8 @@ out_dir: null              # null = outputs/safefall/<expert name>; failures.npz
 out_name: failures.npz
 num_failures: 50           # stop once this many perturbation-induced falls are collected
 keep_all: false            # true = one batch of task.num_envs, save every rollout unfiltered (ignores the two below)
+num_batches: 1             # keep_all: number of batches; > 1 writes failures_b<k>.npz per batch (resumable)
+lite: false                # save only the robot state the fall predictor needs (float16) + per-rollout labels
 num_recoveries: 15         # ... and this many perturbed rollouts that did not fall (spread over the modes)
 max_batches: 8             # give up after this many batches of task.num_envs rollouts
 seed: 0

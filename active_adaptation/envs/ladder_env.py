@@ -169,7 +169,8 @@ class LadderEnv(_Env):
 
         scene_cfg.terrain = TERRAINS[self.cfg.terrain]
         scene_cfg.contact_forces = ContactSensorCfg(
-            prim_path="{ENV_REGEX_NS}/Robot/.*(ankle_roll|wrist_.*)_link",
+            # bodies with contact sensing; scripts/safefall uses ".*" (every link) for the damage-aware reward
+            prim_path="{ENV_REGEX_NS}/Robot/" + self.cfg.get("contact_sensor_bodies", ".*(ankle_roll|wrist_.*)_link"),
             history_length=3,
             track_air_time=True
         )

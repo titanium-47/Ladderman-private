@@ -1,0 +1,119 @@
+# Config for scripts/safefall/train_safety.py: SafeFall safety policy on the ladder, damage-aware reward only.
+# Inherits the expert / env settings from record.yaml (expert_dir, fall thresholds, ...).
+defaults:
+  - record
+  - _self_
+
+hydra:
+  run:
+    dir: ./outputs_play/safefall_safety/${now:%Y-%m-%d}/${now:%H-%M-%S}
+
+expert_dir: outputs/teachers/paper12/incl57.0_sp0.25
+predictor_path: ???          # scripts/safefall/train_predictor.py output
+threshold: null              # P(fall) trigger; null = the predictor's validated threshold
+out_dir: null                # null = outputs/safefall_safety/<expert>/<algo.name>; resumes from out_dir/latest.pt
+algo_name: ppo               # ppo | flashsac | expert (no learning: the expert keeps control) | default_pose
+seed: 0
+total_env_steps: 200_000_000 # env steps (all envs, expert phase included)
+max_hours: 23.0              # stop (and save) after this long
+save_every_s: 900
+log_every_s: 60
+wandb_mode: offline          # online | offline | disabled
+
+task:
+  num_envs: 4096             # (the rest of task comes from <expert_dir>/cfg.yaml)
+contact_sensor_bodies: ".*"  # contact forces on every link (damage-aware reward); copied into task
+
+episode_steps: 40            # SafeFall: fixed 40-step (0.8 s) safety episodes, from detection to impact
+history: 5                   # actor observations stacked over 5 steps
+min_expert_steps: 10         # ignore the predictor for the first steps after a reset (GRU warm-up)
+allow_trigger_before_perturb: true   # deployment-like: the predictor may fire on spontaneous expert falls too
+expert_timeout_s: 2.0        # no detection this long after the perturbation -> reset
+missed_fall_z: 0.35          # pelvis below this in the expert phase = a fall the predictor missed -> reset
+
+obs_noise:                   # SafeFall Table II, uniform +-
+  rpy: 0.05
+  gravity: 0.05
+  ang_vel: 0.2
+  joint_pos: 0.01
+  joint_vel: 1.5
+
+perturb:                     # same as record_failures.yaml (the dataset the predictor was trained on)
+  modes: [push, slip, push_slip]
+  delay_s: [0.3, 1.5]        # perturbation U(delay_s) s after each reset
+  torque_off_s: null
+  push_vx: [-2.0, 2.0]
+  push_vy: [-1.0, 1.0]
+  slip_speed: 1.0
+  slip_hold_steps: 5
+  slip_friction: 0.05
+  slip_friction_s: 0.2
+  stance_force: 20.0
+  push_slip_slip_speed: 1.5
+  push_slip_max_gap_s: 0.5
+
+reward:                      # damage-aware reward (active_adaptation/safefall/damage.py)
+  # The paper does not give w_c, w_j, w_e. With these, a typical fall costs ~1e3 (contact; head / hand hits much
+  # more), ~1e2 (joint) and ~1e2 (torque) per episode, so the contact term leads but the others still matter.
+  w_contact: 1.0e-3
+  w_joint: 0.1
+  w_torque: 10.0
+  alpha: 0.3                 # peak-contact weight (paper)
+  contact_eps: 1.0           # N, a link is in contact above this
+  joint_force_limit: 1500.0  # N, joint load capacity (not given in the paper)
+  head_weight: 1000.0
+  head_offset: [0.008, 0.0, 0.386]   # head centre in the torso_link frame (head_link mesh)
+  head_near_ground: 0.12     # m, torso contact = head contact while the head centre is this low (head half-size ~0.1 m)
+  head_near_ladder: 0.10     # m, ... or this close to a ladder cuboid
+  sensitivity:               # [regex, w_s], first match wins (paper: head/hands 1000, shanks/shoulders 1, torso/thighs/elbows 0.5)
+    - [".*ankle.*", 0.0]     # feet
+    - [".*wrist.*", 1000.0]  # hands (the rubber hand is merged into wrist_yaw_link)
+    - [".*knee_link", 1.0]   # shanks
+    - [".*shoulder.*", 1.0]
+    - [".*elbow_link", 0.5]
+    - [".*hip.*", 0.5]       # thighs
+    - ["torso_link", 0.5]
+    - ["waist.*", 0.5]
+    - ["pelvis", 0.5]
+
+ppo:
+  actor_hidden: [512, 256, 128]
+  critic_hidden: [512, 256, 128]
+  init_std: 0.3              # in the normalized action space (1 = the larger joint-limit half range)
+  min_std: 0.02
+  lr: 1.0e-3                 # paper: Adam, 1e-3, adaptive
+  desired_kl: 0.01
+  gamma: 0.99
+  lam: 0.95
+  clip: 0.2
+  epochs: 5
+  num_minibatches: 4
+  value_coef: 1.0
+  entropy_coef: 0.001
+  max_grad_norm: 1.0
+  normalized_G_max: 5.0
+  episodes_per_update: 2048  # x 40 steps = 81,920 transitions per update
+
+flashsac:                    # rsl_rl_flashsac benchmark defaults
+  actor_hidden_dim: 128
+  actor_num_blocks: 2
+  critic_hidden_dim: 256
+  critic_num_blocks: 2
+  num_bins: 101
+  normalized_G_max: 5.0
+  batch_size: 2048
+  updates_per_step: 2        # gradient updates per env step (reference: 2 with 1024 envs)
+  buffer_episodes: 50000     # x 40 = 2M transitions (obs stored in bfloat16)
+  buffer_min_transitions: 100000
+  lr_init: 3.0e-4
+  lr_peak: 3.0e-4
+  lr_end: 1.5e-4
+  lr_warmup_steps: 0
+  actor_update_period: 2
+  tau: 0.01
+  temp_initial_value: 0.01
+  temp_target_sigma: 0.15
+  gamma: 0.99
+  n_steps: 3
+  noise_zeta_mu: 2.0
+  noise_zeta_max: 16

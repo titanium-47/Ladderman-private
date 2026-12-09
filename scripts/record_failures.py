@@ -42,6 +42,13 @@ Usage:
     python scripts/record_failures.py ... num_failures=50 task.num_envs=128 perturb.modes=[slip]
     python scripts/viser_failures.py --root outputs/safefall        # view them
 
+Large datasets (fall predictor training, scripts/safefall/train_predictor.py):
+    python scripts/record_failures.py keep_all=true num_batches=16 lite=true task.num_envs=2048 \
+        out_dir=outputs/safefall_big/incl57.0_sp0.25
+keep_all with num_batches > 1 writes one file per batch (failures_b000.npz, ...) and skips batches whose file
+already exists, so a preempted job resumes. Each batch is seeded with seed * 1000 + batch. lite=true saves only
+the robot state the predictor needs (root pose / velocity, joint pos / vel, float16) and the per-rollout labels.
+
 Output: <out_dir>/failures.npz. It has the record_rollout.py keys plus body_pos (every link), joint_vel,
 root velocities, actions, the perturbation parameters, impact_step and the per-mode statistics.
 """
@@ -75,6 +82,18 @@ def yaw_rotate(q, v):
     yaw = torch.atan2(2 * (w * z + x * y), 1 - 2 * (y * y + z * z))
     c, s = yaw.cos(), yaw.sin()
     return torch.stack([c * v[:, 0] - s * v[:, 1], s * v[:, 0] + c * v[:, 1], v[:, 2]], -1)
+
+
+LITE_SAVE = ["robot_root_pos", "robot_root_quat", "robot_joint_pos", "robot_joint_vel", "root_lin_vel", "root_ang_vel"]
+LITE_SKIP = ["ladder_pos", "ladder_quat", "eef_pos", "eef_ladder_dist", "contact_force", "action", "ref_root_quat",
+             "ref_joint_pos", "robot_keypoints", "ref_keypoints", "terminations"]
+
+
+class _Drop(list):
+    """A list that ignores appends (buffers that lite=true does not record)."""
+
+    def append(self, x):
+        pass
 
 
 class Perturber:
@@ -271,13 +290,25 @@ def main(cfg):
     n_fail = n_rec = 0
     all_slip_dv1, all_slip_slide = [], []
 
-    for batch in range(cfg.max_batches):
+    lite = bool(cfg.get("lite", False))
+    per_batch = bool(cfg.keep_all) and int(cfg.get("num_batches", 1)) > 1
+    n_batches = int(cfg.get("num_batches", 1)) if cfg.keep_all else cfg.max_batches
+    os.makedirs(out_dir, exist_ok=True)
+    for batch in range(n_batches):
+        batch_path = os.path.join(out_dir, f"failures_b{batch:03d}.npz")
+        if per_batch:
+            if os.path.exists(batch_path):
+                print(f"[record_failures] batch {batch}: {batch_path} exists, skipping")
+                continue
+            gen.manual_seed(int(cfg.seed) * 1000 + batch)
         pert = Perturber(cfg, base, window, gen)
         buf = {k: [] for k in [
             "robot_root_pos", "robot_root_quat", "robot_joint_pos", "robot_joint_vel", "root_lin_vel", "root_ang_vel",
             "ref_root_pos", "ref_root_quat", "ref_joint_pos", "robot_keypoints", "ref_keypoints",
             "eef_pos", "eef_ladder_dist", "ladder_pos", "ladder_quat", "contact_force", "body_pos", "foot_vel",
             "action", "terminations"]}
+        if lite:
+            buf.update({k: _Drop() for k in LITE_SKIP})
         with torch.inference_mode(), set_exploration_type(ExplorationType.MODE):
             td = env.reset()
             for step in range(T - 1):
@@ -317,7 +348,7 @@ def main(cfg):
                 buf["terminations"].append(flags)
                 td = step_mdp(td)
 
-        arr = {k: torch.stack(v, 1).cpu().numpy() for k, v in buf.items()}
+        arr = {k: torch.stack(v, 1).cpu().numpy() for k, v in buf.items() if not isinstance(v, _Drop)}
         for k in arr:
             if arr[k].dtype != bool:
                 arr[k] = arr[k].astype(np.float32)
@@ -376,10 +407,24 @@ def main(cfg):
             "slip_step": pert.slip_step.cpu().numpy(), "slip_foot": pert.slip_foot.cpu().numpy(),
             "slip_dv": pert.slip_dv.cpu().numpy(), "slip_dv_one_step": slip_dv1, "slip_slide_0p2s": slip_slide,
             "final_root_err": np.linalg.norm(arr["ref_root_pos"][:, -1] - arr["robot_root_pos"][:, -1], axis=-1),
-            "keypoint_err": np.linalg.norm(arr["robot_keypoints"] - arr["ref_keypoints"], axis=-1).mean(-1),
+            "keypoint_err": np.linalg.norm(arr["robot_keypoints"] - arr["ref_keypoints"], axis=-1).mean(-1)
+            if "robot_keypoints" in arr else np.zeros(N, np.float32),
             "batch": np.full(N, batch), "env_id": np.arange(N),
             "spawn_ejected": spawn_ejected, "fell_before_perturb": fell_before, "perturbation_failure": failure,
         }
+        if lite:
+            arr = {k: arr[k].astype(np.float16) for k in LITE_SAVE}
+        if per_batch:
+            np.savez_compressed(
+                batch_path, **arr, **extra, fell=fell, dt=np.float32(dt),
+                joint_names=np.array(robot.joint_names), body_names=np.array(robot.body_names),
+                default_joint_pos=robot.data.default_joint_pos[0].cpu().numpy(), modes=np.array(MODES),
+                summary=json.dumps({"batch": batch, "perturb": OmegaConf.to_container(cfg.perturb),
+                                    "per_mode": stats, "expert": expert}))
+            print(f"[record_failures] batch {batch}: {int(failure.sum())} falls of {N}, saved {batch_path}; "
+                  f"stats so far {json.dumps(stats)}")
+            sys.stdout.flush()
+            continue
         for k, v in {**arr, **extra}.items():
             keep.setdefault(k, []).append(v[idx])
         keep.setdefault("fell", []).append(fell[idx])
@@ -391,6 +436,10 @@ def main(cfg):
         if cfg.keep_all or (n_fail >= cfg.num_failures and n_rec >= cfg.num_recoveries):
             break
 
+    if per_batch:
+        print(f"[record_failures] done, {n_batches} batches in {out_dir}")
+        sys.stdout.flush()
+        os._exit(0)
     out = {k: np.concatenate(v, 0) for k, v in keep.items()}
     if cfg.keep_all:
         n_fail, n_rec = int(out["perturbation_failure"].sum()), int((~out["fell"]).sum())
@@ -417,6 +466,7 @@ def main(cfg):
         keypoint_names=np.array(cmd.tracking_keypoint_names), eef_names=np.array(eef_names),
         term_keys=np.array(term_keys), contact_body_names=np.array(contact_sensor.body_names),
         ladder_names=np.array(ladder_names), ladder_size=ladder_size, modes=np.array(MODES),
+        default_joint_pos=robot.data.default_joint_pos[0].cpu().numpy(),
         summary=json.dumps(summary))
     print(json.dumps(summary, indent=2))
     print(f"Saved {path}")
