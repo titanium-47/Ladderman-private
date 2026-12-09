@@ -22,6 +22,7 @@ seed: 0
 # SafeFall (arXiv 2511.18509, Table I) fall-inducing factors. Each rollout gets one mode.
 perturb:
   modes: [push, slip, push_slip]   # sampled uniformly per rollout; also available: torque_off
+  none_frac: 0.0                   # this fraction of the rollouts gets no perturbation at all (mode "none")
   window: ladder                   # ladder = while a hand holds a rung (ref labels); full = anywhere along the clip
   torque_off_s: null               # torque_off: motors stay off this long (s); null = for the rest of the rollout
   # "External force": velocity perturbation of the torso (pelvis root), in the robot heading frame.

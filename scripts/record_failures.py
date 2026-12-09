@@ -71,7 +71,7 @@ sys.path.insert(0, REPO_ROOT)
 import active_adaptation  # noqa: E402,F401
 from scripts.record_rollout import build_cfg, ladder_pose_physx, point_box_distance  # noqa: E402
 
-MODES = ["push", "slip", "push_slip", "torque_off"]
+MODES = ["push", "slip", "push_slip", "torque_off", "none"]  # none = unperturbed (perturb.none_frac)
 LEG_JOINTS = ["hip_pitch", "hip_roll", "hip_yaw", "knee", "ankle_pitch", "ankle_roll"]
 FEET = ["left_ankle_roll_link", "right_ankle_roll_link"]
 
@@ -123,6 +123,9 @@ class Perturber:
         dt = base.step_dt
         mode_ids = torch.tensor([MODES.index(m) for m in p.modes], device=dev)
         self.mode = mode_ids[torch.randint(len(mode_ids), (N,), generator=gen, device=dev)]
+        if float(p.get("none_frac", 0.0) or 0.0) > 0:  # a fraction of the rollouts is left unperturbed
+            none = torch.rand(N, generator=gen, device=dev) < float(p.none_frac)
+            self.mode = torch.where(none, MODES.index("none"), self.mode)
         lo, hi = window
         first = torch.randint(lo, hi + 1, (N,), generator=gen, device=dev)
         gap = (torch.rand(N, generator=gen, device=dev) * p.push_slip_max_gap_s / dt).long()
@@ -372,7 +375,7 @@ def main(cfg):
         spawn_ejected = np.linalg.norm(arr["robot_root_pos"][:, 0] - arr["ref_root_pos"][:, 0], axis=-1) > cfg.spawn_thres
         first = pert.first_step().cpu().numpy()
         # applied before the action of frame `first`, so the effect first shows in frame `first`
-        fell_before = fell & (fall_step < first)
+        fell_before = fell & ((first < 0) | (fall_step < first))  # unperturbed rollouts that fall count here too
         failure = fell & ~fell_before & ~spawn_ejected
         # ground impact: first frame after the perturbation where a non-foot link origin is below impact_z
         low = (arr["body_pos"][..., non_foot, 2] < cfg.impact_z).any(-1)  # [N, T]
