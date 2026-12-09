@@ -1,0 +1,47 @@
+# Config for scripts/record_failures.py: perturbed teacher rollouts -> a dataset of falls (SafeFall-style).
+# Inherits everything from record.yaml (expert_dir, fall thresholds, ...).
+defaults:
+  - record
+  - _self_
+
+hydra:
+  run:
+    dir: ./outputs_play/record_failures/${now:%Y-%m-%d}/${now:%H-%M-%S}
+
+expert_dir: outputs/teachers/paper12/incl57.0_sp0.25
+out_dir: null              # null = outputs/safefall/<expert name>; failures.npz is written here
+out_name: failures.npz
+num_failures: 50           # stop once this many perturbation-induced falls are collected
+keep_all: false            # true = one batch of task.num_envs, save every rollout unfiltered (ignores the two below)
+num_batches: 1             # keep_all: number of batches; > 1 writes failures_b<k>.npz per batch (resumable)
+lite: false                # save only the robot state the fall predictor needs (float16) + per-rollout labels
+num_recoveries: 15         # ... and this many perturbed rollouts that did not fall (spread over the modes)
+max_batches: 8             # give up after this many batches of task.num_envs rollouts
+seed: 0
+
+# SafeFall (arXiv 2511.18509, Table I) fall-inducing factors. Each rollout gets one mode.
+perturb:
+  modes: [push, slip, push_slip]   # sampled uniformly per rollout; also available: torque_off
+  window: ladder                   # ladder = while a hand holds a rung (ref labels); full = anywhere along the clip
+  torque_off_s: null               # torque_off: motors stay off this long (s); null = for the rest of the rollout
+  # "External force": velocity perturbation of the torso (pelvis root), in the robot heading frame.
+  push_vx: [-2.0, 2.0]             # m/s, forward(+, toward the ladder)/backward
+  push_vy: [-1.0, 1.0]             # m/s, lateral
+  # "Foot slip": 1 m/s horizontal velocity perturbation in a random direction to the stance foot.
+  slip_speed: 1.0                  # m/s
+  slip_hold_steps: 5               # re-impose the slip velocity for this many control steps (5 = 0.1 s; 1 = one-shot kick)
+  # The teachers' foot friction DR goes up to static mu 7.2, so a bare 1 m/s kick is cancelled by friction within
+  # one control step (foot slides ~3 mm). SafeFall's sim had friction U(0.3, 1.0). To make the foot actually slip,
+  # its friction is lowered to slip_friction for slip_friction_s after the kick. null = bare kick only.
+  slip_friction: 0.05
+  slip_friction_s: 0.2
+  stance_force: 20.0               # N, a foot is a stance foot if its contact force is above this
+  push_slip_slip_speed: 1.5        # m/s, slip speed in push_slip rollouts (null = slip_speed)
+  push_slip_max_gap_s: 0.5         # push_slip: the slip comes U[0, gap] s after the push
+  # perturbation time ~ U over the on-ladder part of the clip (either hand holding a rung), shrunk by margin
+  window_margin_s: 0.5
+
+impact_z: 0.12             # ground impact = a non-foot link origin below this height (m)
+
+task:
+  num_envs: 128
