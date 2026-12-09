@@ -56,9 +56,17 @@ class Failures:
         s = int(self.a["impact_step"][i])
         return s if s >= 0 else int(self.a["fall_step"][i])
 
+    def torque_off(self, i):
+        return int(self.a["torque_off_step"][i]) if "torque_off_step" in self.a else -1
+
+    def motors_off(self, i, t):
+        off = self.torque_off(i)
+        on = int(self.a["torque_on_step"][i]) if "torque_on_step" in self.a else -1
+        return off >= 0 and t >= off and (on < 0 or t < on)
+
     def first_perturb(self, i):
-        ps, ss = int(self.a["push_step"][i]), int(self.a["slip_step"][i])
-        return min(x for x in (ps, ss) if x >= 0) if max(ps, ss) >= 0 else -1
+        steps = [x for x in (int(self.a["push_step"][i]), int(self.a["slip_step"][i]), self.torque_off(i)) if x >= 0]
+        return min(steps) if steps else -1
 
     def label(self, i):
         a = self.a
@@ -153,7 +161,8 @@ class Viewer:
             f"{s['num_failures']} failures + {s.get('num_recoveries', 0)} recovered rollouts "
             f"(of {s['num_rollouts']} perturbed): "
             + ", ".join(f"{m} {c}" for m, c in counts.items()) + "  \n"
-            f"push dv_x {p['push_vx']}, dv_y {p['push_vy']} m/s; slip {p['slip_speed']} m/s held "
+            f"modes {p['modes']} over the {p.get('window', 'ladder')} window; push dv_x {p['push_vx']}, dv_y {p['push_vy']} m/s; slip {p['slip_speed']} m/s "
+            f"({p.get('push_slip_slip_speed') or p['slip_speed']} m/s in push_slip) held "
             f"{p['slip_hold_steps']} steps, foot mu {p.get('slip_friction')} for {p.get('slip_friction_s')} s  \n"
             f"slip: median foot slide in 0.2 s {s.get('slip_slide_0.2s_median_m', float('nan')) * 100:.1f} cm")
         rows = ["| mode | rollouts | failures | rate | fell before perturb |", "|---|---|---|---|---|"]
@@ -221,6 +230,8 @@ class Viewer:
                               head_radius=0.03, head_length=0.06, visible=show_slip)
                 sc.add_icosphere("/pert/slip_foot", radius=0.05, color=SLIP_COLOR, position=fp,
                                  visible=bool(self.g_show_pert.value and low_mu))
+                sc.add_label("/pert/motors_off", "MOTORS OFF", position=pelvis + np.array([0.0, 0.0, 0.75]),
+                             anchor="bottom-center", visible=bool(self.g_show_pert.value and f.motors_off(i, t)))
                 kp = self.g_show_kp.value
                 sc.add_point_cloud("/kp/robot", a["robot_keypoints"][i, t], ROBOT_KP_COLOR, point_size=0.03,
                                    point_shape="circle", visible=kp)
@@ -228,6 +239,9 @@ class Viewer:
                                    point_shape="circle", visible=kp)
             mode = f.modes[a["perturb_mode"][i]]
             lines = [f"t = {t * f.dt:.2f} s / {(f.T - 1) * f.dt:.2f} s, phase: {f.phase(i, t)}"]
+            if f.torque_off(i) >= 0:
+                lines.append(f"motor torques -> 0 @ {f.torque_off(i) * f.dt:.2f} s "
+                             f"({'OFF' if f.motors_off(i, t) else 'on'} now)")
             if ps >= 0:
                 db = a["push_dv_body"][i]
                 lines.append(f"push @ {ps * f.dt:.2f} s: dv = ({db[0]:+.2f}, {db[1]:+.2f}) m/s (fwd, left)")
@@ -235,7 +249,7 @@ class Viewer:
                 lines.append(f"slip @ {ss * f.dt:.2f} s: {FEET[foot].split('_')[0]} foot, "
                              f"{np.linalg.norm(a['slip_dv'][i]):.1f} m/s, slid "
                              f"{a['slip_slide_0p2s'][i] * 100:.1f} cm in 0.2 s")
-            elif mode != "push":
+            elif mode in ("slip", "push_slip"):
                 lines.append("slip: never applied (no stance foot after the scheduled time)")
             forces = ", ".join(f"{str(n).replace('_link', '')} {v:.0f}N"
                                for n, v in zip(a["contact_body_names"], a["contact_force"][i, t]) if v > 1.0) or "none"

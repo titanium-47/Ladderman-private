@@ -16,7 +16,12 @@ implements two of them (Table I of the paper), adapted to ladder climbing:
                kick is cancelled within one control step (the foot slides ~3 mm, and 0/64 rollouts fall).
                To make the foot actually slip, its friction is set to slip_friction for slip_friction_s
                after the kick and then restored.
-    push_slip  both. The slip follows the push by U[0, push_slip_max_gap_s] s.
+    push_slip  both. The slip follows the push by U[0, push_slip_max_gap_s] s, at push_slip_slip_speed
+               (default 1.5 m/s, a bit stronger than the 1 m/s slip-only kick).
+    torque_off (not a SafeFall factor) all motor torques go to zero: the PD stiffness and damping of every joint
+               are set to 0 (the actuators are PhysX implicit PD drives), so only passive joint friction /
+               armature remain. Motors stay off for the rest of the rollout (torque_off_s: null) or for
+               torque_off_s seconds.
 
 Every rollout gets one mode. The perturbation time is uniform over the on-ladder part of the clip (from
 the first to the last reference hand-rung contact, shrunk by window_margin_s). If no foot is in contact at
@@ -59,7 +64,7 @@ sys.path.insert(0, REPO_ROOT)
 import active_adaptation  # noqa: E402,F401
 from scripts.record_rollout import build_cfg, ladder_pose_physx, point_box_distance  # noqa: E402
 
-MODES = ["push", "slip", "push_slip"]
+MODES = ["push", "slip", "push_slip", "torque_off"]
 LEG_JOINTS = ["hip_pitch", "hip_roll", "hip_yaw", "knee", "ankle_pitch", "ankle_roll"]
 FEET = ["left_ankle_roll_link", "right_ankle_roll_link"]
 
@@ -86,8 +91,12 @@ class Perturber:
         lo, hi = window
         first = torch.randint(lo, hi + 1, (N,), generator=gen, device=dev)
         gap = (torch.rand(N, generator=gen, device=dev) * p.push_slip_max_gap_s / dt).long()
-        has_push = self.mode != MODES.index("slip")
-        has_slip = self.mode != MODES.index("push")
+        has_push = (self.mode == MODES.index("push")) | (self.mode == MODES.index("push_slip"))
+        has_slip = (self.mode == MODES.index("slip")) | (self.mode == MODES.index("push_slip"))
+        self.torque_off_step = torch.where(self.mode == MODES.index("torque_off"), first, -1)
+        off_s = p.get("torque_off_s", None)
+        self.torque_on_step = torch.where(self.torque_off_step >= 0, self.torque_off_step + int(round(off_s / dt)), -1) \
+            if off_s is not None else torch.full_like(self.torque_off_step, -1)
         self.push_step = torch.where(has_push, first, -1)
         self.slip_due = torch.where(has_slip, torch.where(has_push, first + gap, first), -1)
         u = torch.rand(N, 2, generator=gen, device=dev)
@@ -96,7 +105,10 @@ class Perturber:
             p.push_vy[0] + u[:, 1] * (p.push_vy[1] - p.push_vy[0]),
             torch.zeros(N, device=dev)], -1)
         ang = torch.rand(N, generator=gen, device=dev) * 2 * torch.pi
-        self.slip_dv = torch.stack([ang.cos(), ang.sin(), torch.zeros(N, device=dev)], -1) * p.slip_speed
+        speed = torch.full((N,), float(p.slip_speed), device=dev)
+        if p.get("push_slip_slip_speed", None) is not None:  # push_slip rollouts can use a stronger slip
+            speed = torch.where(self.mode == MODES.index("push_slip"), float(p.push_slip_slip_speed), speed)
+        self.slip_dv = torch.stack([ang.cos(), ang.sin(), torch.zeros(N, device=dev)], -1) * speed[:, None]
         # filled in when applied
         self.push_dv_w = torch.zeros(N, 3, device=dev)
         self.slip_step = torch.full((N,), -1, device=dev, dtype=torch.long)
@@ -117,14 +129,30 @@ class Perturber:
         self.materials = r.root_physx_view.get_material_properties().clone()  # [N, S, 3] cpu, the DR values
         self.slip_friction_steps = int(round(p.slip_friction_s / dt)) if p.slip_friction is not None else 0
         self.friction_restore = torch.full((N,), -1, dtype=torch.long)  # cpu, step at which to restore
+        # motors on for every env at the start of a batch (a previous batch may have switched some off)
+        self._set_motors(torch.arange(N, device=dev), on=True)
+
+    def _set_motors(self, env_ids, on: bool):
+        r = self.robot
+        kp = r.data.default_joint_stiffness[env_ids] if on else torch.zeros_like(r.data.default_joint_stiffness[env_ids])
+        kd = r.data.default_joint_damping[env_ids] if on else torch.zeros_like(r.data.default_joint_damping[env_ids])
+        r.write_joint_stiffness_to_sim(kp, env_ids=env_ids)
+        r.write_joint_damping_to_sim(kd, env_ids=env_ids)
 
     def first_step(self):
-        """Step index of each rollout's first perturbation (push if any, else the scheduled slip)."""
-        return torch.where(self.push_step >= 0, self.push_step, self.slip_due)
+        """Step index of each rollout's first perturbation (push if any, else torque-off, else the scheduled slip)."""
+        return torch.where(self.push_step >= 0, self.push_step,
+                           torch.where(self.torque_off_step >= 0, self.torque_off_step, self.slip_due))
 
     def apply(self, t: int, foot_force: torch.Tensor):
         """Apply the perturbations due at control step t (before env.step). foot_force: [N, 2] N."""
         r, dev = self.robot, self.dev
+        off_ids = (self.torque_off_step == t).nonzero().squeeze(-1)
+        if len(off_ids):
+            self._set_motors(off_ids, on=False)
+        on_ids = (self.torque_on_step == t).nonzero().squeeze(-1)
+        if len(on_ids):
+            self._set_motors(on_ids, on=True)
         push_ids = (self.push_step == t).nonzero().squeeze(-1)
         if len(push_ids):
             vel = r.data.root_com_vel_w[push_ids].clone()
@@ -231,7 +259,9 @@ def main(cfg):
     on = np.nonzero((oc > 0).any(-1))[0]
     margin = int(round(cfg.perturb.window_margin_s / dt))
     window = (int(on[0]) + margin, int(on[-1]) - margin)
-    print(f"[record_failures] clip {T} steps, on-ladder perturbation window: steps {window} "
+    if cfg.perturb.get("window", "ladder") == "full":  # anywhere along the clip
+        window = (margin, T - 2 - margin)
+    print(f"[record_failures] clip {T} steps, perturbation window ({cfg.perturb.get('window', 'ladder')}): steps {window} "
           f"({window[0] * dt:.2f}-{window[1] * dt:.2f} s)")
 
     gen = torch.Generator(device=dev)
@@ -340,6 +370,7 @@ def main(cfg):
             idx = np.arange(N)
         extra = {
             "fall_step": fall_step, "impact_step": impact_step, "perturb_mode": mode,
+            "torque_off_step": pert.torque_off_step.cpu().numpy(), "torque_on_step": pert.torque_on_step.cpu().numpy(),
             "push_step": pert.push_step.cpu().numpy(), "push_dv_body": pert.push_dv_b.cpu().numpy(),
             "push_dv_world": pert.push_dv_w.cpu().numpy(),
             "slip_step": pert.slip_step.cpu().numpy(), "slip_foot": pert.slip_foot.cpu().numpy(),

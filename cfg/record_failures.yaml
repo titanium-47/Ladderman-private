@@ -19,7 +19,9 @@ seed: 0
 
 # SafeFall (arXiv 2511.18509, Table I) fall-inducing factors. Each rollout gets one mode.
 perturb:
-  modes: [push, slip, push_slip]   # sampled uniformly per rollout
+  modes: [push, slip, push_slip]   # sampled uniformly per rollout; also available: torque_off
+  window: ladder                   # ladder = while a hand holds a rung (ref labels); full = anywhere along the clip
+  torque_off_s: null               # torque_off: motors stay off this long (s); null = for the rest of the rollout
   # "External force": velocity perturbation of the torso (pelvis root), in the robot heading frame.
   push_vx: [-2.0, 2.0]             # m/s, forward(+, toward the ladder)/backward
   push_vy: [-1.0, 1.0]             # m/s, lateral
@@ -32,6 +34,7 @@ perturb:
   slip_friction: 0.05
   slip_friction_s: 0.2
   stance_force: 20.0               # N, a foot is a stance foot if its contact force is above this
+  push_slip_slip_speed: 1.5        # m/s, slip speed in push_slip rollouts (null = slip_speed)
   push_slip_max_gap_s: 0.5         # push_slip: the slip comes U[0, gap] s after the push
   # perturbation time ~ U over the on-ladder part of the clip (either hand holding a rung), shrunk by margin
   window_margin_s: 0.5
