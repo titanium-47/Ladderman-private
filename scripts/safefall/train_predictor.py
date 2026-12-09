@@ -133,7 +133,8 @@ def main():
     ap.add_argument("--wd", type=float, default=1e-4)
     ap.add_argument("--crop_s", type=float, default=4.0)
     ap.add_argument("--burn_in_s", type=float, default=0.3)
-    ap.add_argument("--iters_per_epoch", type=int, default=0, help="0 = n_train * T / (batch * crop) (one pass)")
+    ap.add_argument("--iters_per_epoch", type=int, default=2000,
+                    help="0 = one pass over the frames (n_train * T / (batch * crop)); too few updates for ~30k rollouts")
     ap.add_argument("--val_frac", type=float, default=0.2)
     ap.add_argument("--target_far", type=float, default=0.01)
     ap.add_argument("--seed", type=int, default=0)
