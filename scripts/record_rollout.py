@@ -72,6 +72,11 @@ def build_cfg(cfg):
     if cfg.vecnorm_path is not None and not os.path.isabs(cfg.vecnorm_path):
         cfg.vecnorm_path = os.path.join(REPO_ROOT, cfg.vecnorm_path)
     cfg.checkpoint_path = to_absolute_path(cfg.checkpoint_path)
+    # evaluate on a different ladder than the expert's, e.g. "+ladder_override={rung_spacing:0.27}"
+    # (applied after the task is replaced, so task.command.ladder_config overrides would be lost)
+    for k, v in (cfg.get("ladder_override", None) or {}).items():
+        assert k in cfg.task.command.ladder_config, f"unknown ladder_config key {k}"
+        cfg.task.command.ladder_config[k] = v
     if cfg.nominal_ladder and "ladder_geometry_randomization" in cfg.task.randomization:
         cfg.task.randomization.ladder_geometry_randomization.enabled = False
     if cfg.render_check:
