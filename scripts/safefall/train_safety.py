@@ -137,9 +137,15 @@ def main(cfg):
         try:
             import wandb
             rid = os.environ.get("WANDB_RUN_ID") or f"safefall-{expert}-{algo_name}".replace(".", "p")
-            wandb_run = wandb.init(project=cfg.wandb.get("project", "ladderman"), id=rid, resume="allow",
-                                   name=f"safefall-{algo_name}-{expert}", mode=cfg.wandb_mode, dir=out_dir,
-                                   config=OmegaConf.to_container(cfg), tags=["safefall", algo_name])
+            kw = dict(project=cfg.wandb.get("project", "ladderman"), id=rid, resume="allow",
+                      name=f"safefall-{algo_name}-{expert}", dir=out_dir,
+                      config=OmegaConf.to_container(cfg), tags=["safefall", algo_name])
+            try:
+                wandb_run = wandb.init(mode=cfg.wandb_mode, **kw)
+            except Exception as e:  # e.g. no network / key: keep the logs locally instead of losing them
+                print(f"[safefall] wandb {cfg.wandb_mode} failed ({e}); falling back to offline")
+                wandb_run = wandb.init(mode="offline", **kw)
+            print(f"[safefall] wandb {wandb_run.settings.mode}: {getattr(wandb_run, 'url', None)}")
         except Exception as e:  # logging must not kill training
             print(f"[safefall] wandb disabled: {e}")
 

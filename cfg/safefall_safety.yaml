@@ -18,7 +18,7 @@ total_env_steps: 200_000_000 # env steps (all envs, expert phase included)
 max_hours: 23.0              # stop (and save) after this long
 save_every_s: 900
 log_every_s: 60
-wandb_mode: offline          # online | offline | disabled
+wandb_mode: online           # online | offline | disabled (online needs WANDB_API_KEY)
 
 task:
   num_envs: 4096             # (the rest of task comes from <expert_dir>/cfg.yaml)
