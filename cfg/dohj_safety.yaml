@@ -1,0 +1,59 @@
+# Config for scripts/dohj/train_dohj.py: DOHJ-PPO (Avoid) safety policy + safety value function on the ladder.
+# Inherits the expert / env settings from record.yaml (expert_dir, ...); task/algo come from <expert_dir>/cfg.yaml.
+defaults:
+  - record
+  - _self_
+
+hydra:
+  run:
+    dir: ./outputs_play/dohj_safety/${now:%Y-%m-%d}/${now:%H-%M-%S}
+
+expert_dir: outputs/teachers/paper12/incl57.0_sp0.25
+datasets:                    # reset states: every frame of these perturbed-expert datasets (record_failures.py, full)
+  - outputs/safefall_v4_500/push
+  - outputs/safefall_v4_500/slip
+  - outputs/safefall_v4_500/push_slip
+mode: train                  # train | eval (rollouts from dataset states, no learning; see eval_* below)
+policy: dohj                 # dohj (residual on the expert) | expert (residual = 0: the expert baseline)
+out_dir: null                # null = outputs/dohj_safety/<expert>/<run_name>; resumes from out_dir/latest_{a,b}.pt
+run_name: dohj
+seed: 0
+total_env_steps: 300_000_000
+max_hours: 15.5
+save_every_s: 900
+log_every_s: 60
+wandb_mode: online           # online | offline | disabled
+
+task:
+  num_envs: 4096
+
+max_episode_steps: 250       # 5 s from the reset state (truncated, bootstrapped)
+min_remaining: 20            # reset frames need this many steps left in the reference clip
+rollout_steps: 32            # steps per env per PPO update (4096 x 32 = 131k transitions)
+actor_keys: [command, policy, object, priv]   # the expert's observation groups (VecNorm'd with its frozen stats)
+critic_extra_keys: [safety_] # the critic also sees l and its terms
+margin:                      # safety_margin observation (active_adaptation/envs/mdp/observations/safety.py)
+  return_terms: true
+slip_friction: 0.01          # the dataset's slip window (record: perturb.slip_friction / slip_friction_s)
+slip_friction_s: 0.4
+
+dohj:                        # DOHJ-PPO, paper Tables 2-5 (Hopper / F16 / SafetyGym / HalfCheetah share these)
+  residual: true             # a = a_expert + u; false = learn a from scratch
+  hidden: [256, 256]         # MLP, tanh
+  init_std: 0.1              # residual exploration std (action units; the expert's action scale is ~0.35-0.55 rad)
+  std_range: [0.02, 0.5]
+  actor_lr: [3.0e-4, 0.0]    # linear decay
+  critic_lr: [3.0e-4, 0.0]
+  entropy_coef: [1.0e-2, 0.0]
+  gamma: [0.995, 0.999]      # linear anneal
+  lam: 0.95
+  clip: 0.2
+  epochs: 10
+  num_minibatches: 32
+  value_coef: 1.0
+  max_grad_norm: 1.0
+  target_kl: 0.05            # stop an update's epochs once the mean approx KL of an epoch exceeds this (null = off;
+                             # not in the paper: with a 0.1-std residual, 10 epochs gave KL ~1.8 on the first updates)
+
+eval_checkpoint: null        # mode=eval: policy checkpoint (null + policy=expert = the expert baseline)
+eval_episodes: 20000         # mode=eval: number of episodes (dataset states sampled uniformly)

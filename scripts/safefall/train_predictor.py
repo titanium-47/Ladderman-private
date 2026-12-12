@@ -39,6 +39,28 @@ from active_adaptation.safefall.predictor import FallPredictor, predictor_featur
 SAFE, FALL, MASK = 0, 1, -1
 
 
+def frame_labels(d):
+    """Per-frame SAFE / FALL / MASK labels [N, T] of a failures npz (dict-like), plus fell, impact, t0, first.
+
+    Shared with scripts/viser_fall_labels.py so the viewer shows exactly what the predictor is trained on.
+    """
+    dt = float(d["dt"])
+    N, T = d["robot_root_pos"].shape[:2]
+    push, slip = d["push_step"], d["slip_step"]
+    first = np.where(push >= 0, np.where(slip >= 0, np.minimum(push, slip), push), slip)
+    y = np.full((N, T), SAFE, np.int8)
+    t = np.arange(T)[None]
+    fell, imp = d["fell"].astype(bool), d["impact_step"].copy()
+    imp = np.where(fell & (imp < 0), d["fall_step"], imp)  # no ground impact found: use the fall frame
+    t0 = np.where(d["fell_before_perturb"] | (first < 0), np.maximum(imp - int(1.5 / dt), 0), first)
+    Tr = imp - t0
+    fl = fell[:, None]
+    y[fl & (t > (t0 + 2 * Tr / 3)[:, None])] = MASK
+    y[fl & (t >= (imp - int(round(0.1 / dt)))[:, None])] = FALL
+    y[fl & (t > (imp + int(round(0.5 / dt)))[:, None])] = MASK
+    return y, fell, imp, t0, first
+
+
 def load(paths):
     feats, labels, info = [], [], []
     for p in paths:
@@ -50,19 +72,8 @@ def load(paths):
                                torch.as_tensor(d["robot_joint_pos"].astype(np.float32)),
                                torch.as_tensor(d["robot_joint_vel"].astype(np.float32)),
                                torch.as_tensor(d["default_joint_pos"].astype(np.float32)))
-        N, T = x.shape[:2]
-        push, slip = d["push_step"], d["slip_step"]
-        first = np.where(push >= 0, np.where(slip >= 0, np.minimum(push, slip), push), slip)
-        y = np.full((N, T), SAFE, np.int8)
-        t = np.arange(T)[None]
-        fell, imp = d["fell"].astype(bool), d["impact_step"].copy()
-        imp = np.where(fell & (imp < 0), d["fall_step"], imp)  # no ground impact found: use the fall frame
-        t0 = np.where(d["fell_before_perturb"] | (first < 0), np.maximum(imp - int(1.5 / dt), 0), first)
-        Tr = imp - t0
-        fl = fell[:, None]
-        y[fl & (t > (t0 + 2 * Tr / 3)[:, None])] = MASK
-        y[fl & (t >= (imp - int(round(0.1 / dt)))[:, None])] = FALL
-        y[fl & (t > (imp + int(round(0.5 / dt)))[:, None])] = MASK
+        T = x.shape[1]
+        y, fell, imp, t0, first = frame_labels(d)
         keep = ~d["spawn_ejected"].astype(bool)
         feats.append(x[keep].half())
         labels.append(torch.as_tensor(y[keep]))

@@ -71,7 +71,7 @@ sys.path.insert(0, REPO_ROOT)
 import active_adaptation  # noqa: E402,F401
 from scripts.record_rollout import build_cfg, ladder_pose_physx, point_box_distance  # noqa: E402
 
-MODES = ["push", "slip", "push_slip", "torque_off"]
+MODES = ["push", "slip", "push_slip", "torque_off", "none"]  # none = unperturbed (perturb.none_frac)
 LEG_JOINTS = ["hip_pitch", "hip_roll", "hip_yaw", "knee", "ankle_pitch", "ankle_roll"]
 FEET = ["left_ankle_roll_link", "right_ankle_roll_link"]
 
@@ -96,6 +96,22 @@ class _Drop(list):
         pass
 
 
+def sample_push_dv(p, n, gen, dev):
+    """Push velocity changes [n, 3] in the robot heading frame (x forward, y left).
+
+    p.push_speed = [lo, hi]: |dv| ~ U[lo, hi] in a uniformly random horizontal direction.
+    p.push_speed = null: dv_x ~ U(push_vx), dv_y ~ U(push_vy) independently (|dv| can be ~0).
+    """
+    sp = p.get("push_speed", None)
+    if sp is not None:
+        mag = sp[0] + torch.rand(n, generator=gen, device=dev) * (sp[1] - sp[0])
+        ang = torch.rand(n, generator=gen, device=dev) * 2 * torch.pi
+        return torch.stack([mag * ang.cos(), mag * ang.sin(), torch.zeros(n, device=dev)], -1)
+    u = torch.rand(n, 2, generator=gen, device=dev)
+    return torch.stack([p.push_vx[0] + u[:, 0] * (p.push_vx[1] - p.push_vx[0]),
+                        p.push_vy[0] + u[:, 1] * (p.push_vy[1] - p.push_vy[0]), torch.zeros(n, device=dev)], -1)
+
+
 class Perturber:
     """Samples and applies the SafeFall push / foot-slip perturbations for one batch of rollouts."""
 
@@ -107,6 +123,9 @@ class Perturber:
         dt = base.step_dt
         mode_ids = torch.tensor([MODES.index(m) for m in p.modes], device=dev)
         self.mode = mode_ids[torch.randint(len(mode_ids), (N,), generator=gen, device=dev)]
+        if float(p.get("none_frac", 0.0) or 0.0) > 0:  # a fraction of the rollouts is left unperturbed
+            none = torch.rand(N, generator=gen, device=dev) < float(p.none_frac)
+            self.mode = torch.where(none, MODES.index("none"), self.mode)
         lo, hi = window
         first = torch.randint(lo, hi + 1, (N,), generator=gen, device=dev)
         gap = (torch.rand(N, generator=gen, device=dev) * p.push_slip_max_gap_s / dt).long()
@@ -118,11 +137,7 @@ class Perturber:
             if off_s is not None else torch.full_like(self.torque_off_step, -1)
         self.push_step = torch.where(has_push, first, -1)
         self.slip_due = torch.where(has_slip, torch.where(has_push, first + gap, first), -1)
-        u = torch.rand(N, 2, generator=gen, device=dev)
-        self.push_dv_b = torch.stack([
-            p.push_vx[0] + u[:, 0] * (p.push_vx[1] - p.push_vx[0]),
-            p.push_vy[0] + u[:, 1] * (p.push_vy[1] - p.push_vy[0]),
-            torch.zeros(N, device=dev)], -1)
+        self.push_dv_b = sample_push_dv(p, N, gen, dev)
         ang = torch.rand(N, generator=gen, device=dev) * 2 * torch.pi
         speed = torch.full((N,), float(p.slip_speed), device=dev)
         if p.get("push_slip_slip_speed", None) is not None:  # push_slip rollouts can use a stronger slip
@@ -360,7 +375,7 @@ def main(cfg):
         spawn_ejected = np.linalg.norm(arr["robot_root_pos"][:, 0] - arr["ref_root_pos"][:, 0], axis=-1) > cfg.spawn_thres
         first = pert.first_step().cpu().numpy()
         # applied before the action of frame `first`, so the effect first shows in frame `first`
-        fell_before = fell & (fall_step < first)
+        fell_before = fell & ((first < 0) | (fall_step < first))  # unperturbed rollouts that fall count here too
         failure = fell & ~fell_before & ~spawn_ejected
         # ground impact: first frame after the perturbation where a non-foot link origin is below impact_z
         low = (arr["body_pos"][..., non_foot, 2] < cfg.impact_z).any(-1)  # [N, T]
