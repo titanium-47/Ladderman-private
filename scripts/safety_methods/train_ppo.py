@@ -233,16 +233,18 @@ def mixing_row(data, dmg_idx, ep_t, n_push, phase, every, gamma, lam):
 
 
 def summarize_mixing(rows, out_dir, run, warm=10):
-    """Pass if, after `warm` iterations, every batch holds both populations (damage-positive transitions in [1%, 50%])
-    and the per-batch std of the damage reward-to-go is stable (coefficient of variation < 0.5)."""
+    """Pass if, after `warm` iterations, every batch holds both populations (falling / on-the-ground transitions in
+    [1%, 50%]; the damage penalty itself is non-zero on almost every transition, also while climbing normally, so it
+    does not separate them) and the per-batch std of the damage reward-to-go is stable (coefficient of variation < 0.5)."""
     r = rows[warm:] if len(rows) > warm else rows
-    frac = np.array([x["damage_frac"] for x in r])
+    frac = np.array([x["on_ground_frac"] for x in r])
     sd = np.array([x["adv_dmg_std"] for x in r])
     cv = float(sd.std() / (sd.mean() + 1e-12))
     ok_frac = bool((frac >= 0.01).all() and (frac <= 0.5).all())
     summary = {
         "iters": len(rows), "warm": warm,
-        "damage_frac": {"min": float(frac.min()), "median": float(np.median(frac)), "max": float(frac.max())},
+        "on_ground_frac": {"min": float(frac.min()), "median": float(np.median(frac)), "max": float(frac.max())},
+        "damage_frac_median": float(np.median([x["damage_frac"] for x in r])),
         "post_push_frac_median": float(np.median([x["post_push_frac"] for x in r])),
         "on_ground_frac_median": float(np.median([x["on_ground_frac"] for x in r])),
         "adv_dmg_std": {"min": float(sd.min()), "median": float(np.median(sd)), "max": float(sd.max()), "cv": cv},
