@@ -432,3 +432,76 @@ class rung_removal(_TimedLadderEvent):
             self.view.set_transforms(full, idx)
         self.removed[env_ids] = -1
         self.removed_force[env_ids] = 0.0
+
+
+class lambda_reach_push(Randomization):
+    """The push of lambda_reach's 37-DoF safety-rollout envs (G1FlatEnvCfg_SAFETY_ROLLOUT, push_by_setting_velocity).
+
+    Every `interval_s` of episode time (4 s: pushes at 4, 8, 12, ... s), dv_x and dv_y are drawn independently from
+    N(mean, std) = N(0, 1) m/s in the world frame, redrawn up to `max_attempts` times while outside +-saturation
+    (3 m/s) and then set to the mean, and ADDED to the root velocity. The push is applied right before the first
+    physics substep of policy step k * interval_s / step_dt, i.e. on the state at exactly t = k * interval_s.
+
+    Publishes env.eval_event (time = first push, triggered = after the first push) with the episode's draws:
+    push_dv_w [N, K, 3] (K = pushes that fit in max_episode_length) and num_pushes [N] (pushes applied so far).
+    """
+
+    event_name = "lambda_reach_push"
+
+    def __init__(self, env, interval_s: float = 4.0, mean=(0.0, 0.0), std=(1.0, 1.0), saturation=(3.0, 3.0),
+                 max_attempts: int = 10, enabled: bool = True):
+        super().__init__(env)
+        self.enabled = enabled
+        self.every = max(1, int(round(float(interval_s) / float(self.env.step_dt))))
+        self.mean, self.std, self.sat = [float(m) for m in mean], [float(s) for s in std], [float(s) for s in saturation]
+        self.max_attempts = int(max_attempts)
+        self.asset = self.env.scene["robot"]
+        N, K = self.num_envs, max(1, int(self.env.max_episode_length) // self.every)
+        self.push_dv_w = torch.zeros(N, K, 3, device=self.device)
+        self.num_pushes = torch.zeros(N, dtype=torch.long, device=self.device)
+        self.triggered = torch.zeros(N, dtype=torch.bool, device=self.device)
+        self.event = {"name": self.event_name, "time": torch.full((N,), self.every * float(self.env.step_dt),
+                                                                  device=self.device),
+                      "triggered": self.triggered, "push_dv_w": self.push_dv_w, "num_pushes": self.num_pushes}
+        if not self.enabled:
+            return
+        if getattr(self.env, "eval_event", None) is not None:
+            raise ValueError(f"only one eval perturbation per env ({self.env.eval_event['name']} and {self.event_name})")
+        self.env.eval_event = self.event
+
+    def _sample(self, n: int) -> torch.Tensor:
+        out = torch.zeros(n, 3, device=self.device)
+        for a in range(2):
+            v = self.mean[a] + self.std[a] * torch.randn(n, device=self.device)
+            bad = (v < -self.sat[a]) | (v > self.sat[a])
+            for _ in range(self.max_attempts):
+                if not bad.any():
+                    break
+                v[bad] = self.mean[a] + self.std[a] * torch.randn(int(bad.sum()), device=self.device)
+                bad = (v < -self.sat[a]) | (v > self.sat[a])
+            v[bad] = self.mean[a]
+            out[:, a] = v
+        return out
+
+    def reset(self, env_ids: torch.Tensor):
+        if not self.enabled or len(env_ids) == 0:
+            return
+        K = self.push_dv_w.shape[1]
+        self.push_dv_w[env_ids] = self._sample(len(env_ids) * K).view(len(env_ids), K, 3)
+        self.num_pushes[env_ids] = 0
+        self.triggered[env_ids] = False
+
+    def step(self, substep: int):
+        if not self.enabled or substep != 0:
+            return
+        t = self.env.episode_length_buf  # policy steps completed in this episode
+        k = self.num_pushes
+        due = (t > 0) & (t % self.every == 0) & (t // self.every == k + 1) & (k < self.push_dv_w.shape[1])
+        if not due.any():
+            return
+        ids = due.nonzero().squeeze(-1)
+        vel = self.asset.data.root_com_vel_w[ids].clone()
+        vel[:, :3] += self.push_dv_w[ids, k[ids]]
+        self.asset.write_root_com_velocity_to_sim(vel, env_ids=ids)
+        self.num_pushes[ids] += 1
+        self.triggered[ids] = True
