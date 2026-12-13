@@ -18,7 +18,10 @@ Ladder observation: the policy observes the pose of one rung (`ladder_pos_b` / `
 rung 0 by default). If that rung shakes or is removed, the observation would change with it.
 With `freeze_ladder_obs=True` (the default), the observations keep the ladder pose from just before the
 event, which is what a whole-ladder pose estimate would report. The perturbation then stays purely physical.
-The terms publish it as `env.ladder_obs_pos_w` / `env.ladder_obs_quat_w` [N, num_objects, 3/4].
+The terms publish two pose getters, both computed when they are called (no dependence on the order
+in which update callbacks run): `env.ladder_obs_pose_w()` (what the policy observes) and
+`env.ladder_live_pose_w()` (the ladder physically in place, e.g. the slippery copy after a friction drop,
+used by the tracking command's contact targets). Each returns pos [N, num_objects, 3] and quat wxyz [N, num_objects, 4].
 
 Every term also publishes `env.eval_event` (a dict of [N, ...] tensors, read by `scripts/record_rollout.py`):
     name: str, time: sampled trigger time (s), triggered: bool, plus term-specific entries.
@@ -85,9 +88,9 @@ class _TimedLadderEvent(Randomization):
         if getattr(self.env, "eval_event", None) is not None:
             raise ValueError(f"only one eval perturbation per env ({self.env.eval_event['name']} and {self.event_name})")
         self.env.eval_event = self.event
-        if self.freeze_ladder_obs:
-            self.env.ladder_obs_pos_w = self.obs_pos_w
-            self.env.ladder_obs_quat_w = self.obs_quat_w
+        # pose sources, computed on demand so that no update ordering is assumed
+        self.env.ladder_live_pose_w = self.live_pose_w  # the ladder physically in place (command contact targets)
+        self.env.ladder_obs_pose_w = self.obs_pose_w    # what the policy observes (frozen or live)
 
     # ---- helpers
     def object_indices(self, env_ids: torch.Tensor, obj_ids: torch.Tensor | None = None) -> torch.Tensor:
@@ -144,12 +147,17 @@ class _TimedLadderEvent(Randomization):
         if self.triggered.any():
             self.while_active(substep)
 
-    def update(self):
-        if not (self.enabled and self.freeze_ladder_obs):
-            return
-        live = ~self.triggered
-        self.obs_pos_w[live] = self.ladder.data.object_pos_w[live]
-        self.obs_quat_w[live] = self.ladder.data.object_quat_w[live]
+    def live_pose_w(self) -> tuple[torch.Tensor, torch.Tensor]:
+        """World pose of the ladder physically in place, [N, num_objects, 3] pos and [..., 4] quat wxyz."""
+        return self.ladder.data.object_pos_w, self.ladder.data.object_quat_w
+
+    def obs_pose_w(self) -> tuple[torch.Tensor, torch.Tensor]:
+        """Ladder pose for the policy: frozen at the pre-event pose once triggered (if freeze_ladder_obs)."""
+        pos, quat = self.live_pose_w()
+        if not self.freeze_ladder_obs:
+            return pos, quat
+        m = self.triggered.view(-1, 1, 1)
+        return torch.where(m, self.obs_pos_w, pos), torch.where(m, self.obs_quat_w, quat)
 
 
 class shaky_rungs(_TimedLadderEvent):
@@ -312,6 +320,12 @@ class ladder_friction_drop(_TimedLadderEvent):
         self.p0 = torch.zeros(self.num_envs, self.num_objects, 7, device=self.device)
         self.env.ladder_render_slippery = self.triggered
         self.event.update(friction=torch.full((self.num_envs,), self.friction, device=self.device))
+
+    def live_pose_w(self):
+        # after the swap the original ladder is under the ground; the slippery copy is the one in place
+        m = self.triggered.view(-1, 1, 1)
+        return (torch.where(m, self.slip.data.object_pos_w, self.ladder.data.object_pos_w),
+                torch.where(m, self.slip.data.object_quat_w, self.ladder.data.object_quat_w))
 
     def check_combine_mode(self):
         import omni.usd

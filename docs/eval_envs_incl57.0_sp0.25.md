@@ -6,7 +6,7 @@ Expert `incl57.0_sp0.25` (`checkpoint_final.pt`), incl 57.0 deg, rung spacing 0.
 |---|---|---|---|---|---|---|
 | nominal | 200 | 99.0% | - | - | 0.0% | 20 (100.0%) |
 | shaky_rungs | 200 | 2.0% | 2.0% | 0.5% | 0.0% | 20 (0.0%) |
-| ladder_friction_drop | 200 | 0.0% | 0.0% | 1.0% | 0.0% | 20 (0.0%) |
+| ladder_friction_drop | 200 | 0.0% | 0.0% | 0.0% | 0.0% | 20 (0.0%) |
 | rung_removal | 200 | 0.0% | 0.0% | 0.5% | 0.0% | 20 (0.0%) |
 
 success = ends next to the reference end pose without falling, excluding spawn-ejected rollouts. The 'still up at the event' column also drops rollouts that fell before the perturbation hit.
