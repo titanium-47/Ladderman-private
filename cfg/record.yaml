@@ -19,6 +19,9 @@ ground_z_thres: 0.35       # ... or if the pelvis is this close to the ground
 reach_thres: 0.3           # completed the clip if the final pelvis error is below this
 spawn_thres: 0.05         # spawn-ejected if the pelvis is this far from the reference after the first step
 out_name: rollout.npz
+eval_env: null             # eval perturbation from cfg/task/eval/<name>.yaml (shaky_rungs, ladder_friction_drop, rung_removal)
+save_rollouts: -1          # save only the first n rollouts to the npz (the summary uses all of them); -1 = all
+out_dir: null              # null = <expert_dir>; otherwise the npz (and renders) go here
 
 task:
   num_envs: 32

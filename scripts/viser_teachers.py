@@ -31,6 +31,7 @@ ROBOT_KP_COLOR = (230, 60, 60)
 REF_KP_COLOR = (40, 200, 80)
 REF_GHOST_RGBA = (0.25, 0.55, 1.0, 0.35)
 LADDER_COLOR = (102, 51, 0)
+SLIPPERY_LADDER_COLOR = (140, 205, 255)  # ladder_friction_drop eval env: friction 0.001 ladder in place
 
 
 # ----------------------------------------------------------------------------- data
@@ -65,6 +66,11 @@ class Rollouts:
             tag = f"FELL @ {a['fall_step'][i] * self.dt:.1f}s"
         else:
             tag = "did not complete"
+        if "event_step" in a:
+            es = int(a["event_step"][i])
+            tag += f" | {self.summary.get('event_name', 'event')} @ {es * self.dt:.1f}s" if es >= 0 else " | no event"
+            if a["fell_before_event"][i]:
+                tag += " (fell before it)"
         return f"{i:02d}: {tag}"
 
 
@@ -260,10 +266,11 @@ class Viewer:
         return f"{name}  ({s['policy_success_rate'] * 100:.0f}% success)"
 
     def _table_md(self):
-        rows = ["| expert | success | fell | ejected | kp err |", "|---|---|---|---|---|"]
+        rows = ["| expert | success | post-event | fell | ejected | kp err |", "|---|---|---|---|---|---|"]
         for n, r in self.rolls.items():
             s = r.summary
-            rows.append(f"| {n} | {s['policy_success_rate'] * 100:.0f}% | {s['policy_fall_rate'] * 100:.0f}% | "
+            post = f"{s['post_event_success_rate'] * 100:.0f}%" if "post_event_success_rate" in s else "-"
+            rows.append(f"| {n} | {s['policy_success_rate'] * 100:.0f}% | {post} | {s['policy_fall_rate'] * 100:.0f}% | "
                         f"{s['spawn_ejected_rate'] * 100:.0f}% | {s['median_keypoint_err_m'] * 100:.1f} cm |")
         return ("\n".join(rows) + "\n\nsuccess / fell exclude spawn-ejected episodes; kp err = median over "
                 "frames of the mean keypoint error")
@@ -285,6 +292,15 @@ class Viewer:
             f"peak climb {s['mean_peak_climb_m']:.2f} m (ref {s['ref_peak_climb_m']:.2f} m), "
             f"median keypoint err {s['median_keypoint_err_m'] * 100:.1f} cm"
         )
+        if "event_name" in s:
+            self.g_summary.content += (
+                f"  \neval env **{s['event_name']}**: success among rollouts still up at the event "
+                f"**{s['post_event_success_rate'] * 100:.0f}%** (n={s['post_event_num_rollouts']}), "
+                f"fell before the event {s['fell_before_event_rate'] * 100:.0f}%"
+            )
+            if s.get("num_saved_rollouts", s["num_rollouts"]) != s["num_rollouts"]:
+                self.g_summary.content += f"  \nrates over {s['num_rollouts']} rollouts, {s['num_saved_rollouts']} shown"
+
         self.g_rollout.options = [r.label(i) for i in range(r.N)]
         self.g_rollout.value = self.g_rollout.options[0]
         self.g_t.max = r.T - 1
@@ -301,6 +317,10 @@ class Viewer:
             self.ladder_handles.append(sc.add_box(
                 f"/ladder/{n}", color=LADDER_COLOR, dimensions=tuple(a["ladder_size"][k]),
                 position=a["ladder_pos"][self.i, 0, k], wxyz=a["ladder_quat"][self.i, 0, k]))
+        lp = a["ladder_pos"][self.i]
+        self.ladder_moves = bool(np.abs(lp - lp[:1]).max() > 1e-4)
+        self.slippery = a["ladder_slippery"][self.i] if "ladder_slippery" in a else None
+        self._ladder_slippery_drawn = False
         self.path_handles = [
             sc.add_spline_catmull_rom("/paths/robot", a["robot_root_pos"][self.i, ::5], color=ROBOT_KP_COLOR,
                                       thickness=0.008),
@@ -331,6 +351,16 @@ class Viewer:
                 self.ref_frame.position = a["ref_root_pos"][i, t]
                 self.ref_frame.wxyz = a["ref_root_quat"][i, t]
                 self.ref.update_cfg(a["ref_joint_pos"][i, t][self.idx])
+                if self.ladder_moves:
+                    for k, h in enumerate(self.ladder_handles):
+                        p = a["ladder_pos"][i, t, k]
+                        h.visible = bool(p[2] > -5.0)  # removed rungs sit far below the ground
+                        h.position = p
+                        h.wxyz = a["ladder_quat"][i, t, k]
+                if self.slippery is not None and bool(self.slippery[t]) != self._ladder_slippery_drawn:
+                    self._ladder_slippery_drawn = bool(self.slippery[t])
+                    for h in self.ladder_handles:
+                        h.color = SLIPPERY_LADDER_COLOR if self._ladder_slippery_drawn else LADDER_COLOR
                 show_kp = self.g_show_kp.value
                 sc.add_point_cloud("/kp/robot", a["robot_keypoints"][i, t], ROBOT_KP_COLOR, point_size=0.03,
                                    point_shape="circle", visible=show_kp)
@@ -346,6 +376,26 @@ class Viewer:
                 f"contact: {forces}  \n"
                 f"training terminations firing: {', '.join(fired) if fired else 'none'}"
             )
+            if "event_step" in a:
+                self.g_info.content += "  \n" + self._event_md(i, t)
+
+    def _event_md(self, i, t):
+        r, a = self.cur, self.cur.arr
+        es = int(a["event_step"][i])
+        name = r.summary.get("event_name", "event")
+        if es < 0:
+            return f"**{name}**: not triggered (sampled at {a['event_time'][i]:.2f} s)"
+        state = "ACTIVE" if t >= es else f"in {(es - t) * r.dt:.2f} s"
+        md = f"**{name}** at {es * r.dt:.2f} s: {state}"
+        if "event_removed_rungs" in a:
+            md += ", removed rungs " + ", ".join(
+                f"{int(k)} ({f:.0f} N)" for k, f in zip(a["event_removed_rungs"][i], a["event_removed_force"][i]))
+        if "event_friction" in a:
+            md += f", ladder friction -> {a['event_friction'][i]:g} (light blue ladder)"
+        if "event_amplitude" in a:
+            md += ", rung (amp m, freq Hz): " + ", ".join(
+                f"{amp:.2f}/{fr:.2f}" for amp, fr in zip(a["event_amplitude"][i], a["event_frequency"][i]))
+        return md
 
     def run(self):
         while True:

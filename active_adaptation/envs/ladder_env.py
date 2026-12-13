@@ -20,12 +20,27 @@ def create_ladder_cfg(
     inclination_deg: float = 60.0,
     align_rungs_to_incline: bool = False,
     contact_idx: int = 2,
+    physics_material: dict | None = None,
+    activate_contact_sensors: bool = False,
+    dynamic_rungs: bool = False,
+    dynamic_rung_mass: float = 1000.0,
+    color: tuple[float, float, float] = (0.4, 0.2, 0.0),
 ):
     """Build the ladder as a collection of kinematic cuboids.
 
     Object order in the collection: ``rung_0 .. rung_{num_rungs-1}`` followed by the
     left and right rails (keys ``rung_{num_rungs}`` and ``rung_{num_rungs+1}``).
     ``contact_idx`` is consumed by the tracking command, not here.
+    ``physics_material``: optional ``RigidBodyMaterialCfg`` kwargs (e.g. friction values and
+    ``friction_combine_mode``) bound to every ladder cuboid. ``None`` (training default) binds no material,
+    so PhysX uses the scene default (friction 0.5, combine mode "average").
+    ``activate_contact_sensors``: add the PhysX contact report API to the cuboids (needed for a
+    ContactSensor on the rungs, see ``task.ladder_rung_contact_sensor``).
+    ``dynamic_rungs``: spawn the rungs as heavy (``dynamic_rung_mass``), gravity-free dynamic bodies
+    instead of kinematic ones. The GPU pipeline has no kinematic targets and ignores the velocity of
+    kinematic bodies, so a rung that must move with a real velocity (one the contact solver sees, e.g.
+    the shaky_rungs eval perturbation) has to be dynamic. Something must then hold it every physics step.
+    `LadderEnv` also filters rung-rail collisions.
     """
     import isaaclab.sim as sim_utils
     from isaaclab.assets import RigidObjectCfg, RigidObjectCollectionCfg
@@ -52,19 +67,23 @@ def create_ladder_cfg(
     z_rot = (math.cos(-math.pi * 0.25), 0.0, 0.0, math.sin(-math.pi * 0.25))
     rung_rotation = quat_mul(z_rot, rung_rotation)
 
-    def kinematic_cuboid(size, mass, pos, rot, path):
+    material_cfg = sim_utils.RigidBodyMaterialCfg(**physics_material) if physics_material else None
+
+    def kinematic_cuboid(size, mass, pos, rot, path, dynamic=False):
         return RigidObjectCfg(
             prim_path=path,
             spawn=sim_utils.CuboidCfg(
                 size=size,
-                activate_contact_sensors=False,
-                mass_props=sim_utils.MassPropertiesCfg(mass=mass),
+                activate_contact_sensors=activate_contact_sensors,
+                mass_props=sim_utils.MassPropertiesCfg(mass=dynamic_rung_mass if dynamic else mass),
                 rigid_props=sim_utils.RigidBodyPropertiesCfg(
-                    kinematic_enabled=True,  # fixed in place, but can still be moved programmatically
+                    kinematic_enabled=not dynamic,  # fixed in place, but can still be moved programmatically
                     rigid_body_enabled=True,
+                    disable_gravity=True if dynamic else None,
                 ),
                 collision_props=sim_utils.CollisionPropertiesCfg(collision_enabled=True),
-                visual_material=sim_utils.PreviewSurfaceCfg(diffuse_color=(0.4, 0.2, 0.0)),
+                physics_material=material_cfg,
+                visual_material=sim_utils.PreviewSurfaceCfg(diffuse_color=tuple(color)),
             ),
             init_state=RigidObjectCfg.InitialStateCfg(pos=pos, rot=rot),
         )
@@ -78,7 +97,8 @@ def create_ladder_cfg(
             base_position[2] + ladder_direction[2] * offset,
         )
         ladder_cfg_list.append(
-            kinematic_cuboid(rung_size, rung_mass, rung_position, rung_rotation, f"{prim_path}_rung_{idx}")
+            kinematic_cuboid(rung_size, rung_mass, rung_position, rung_rotation, f"{prim_path}_rung_{idx}",
+                             dynamic=dynamic_rungs)
         )
 
     # two side rails along the ladder axis
@@ -99,6 +119,23 @@ def create_ladder_cfg(
     return RigidObjectCollectionCfg(
         rigid_objects={f"rung_{idx}": cfg for idx, cfg in enumerate(ladder_cfg_list)}
     )
+
+
+def filter_rung_rail_collisions(prim_path: str, num_rungs: int, num_envs: int):
+    """Disable rung-rail collisions (UsdPhysics.FilteredPairsAPI), needed when the rungs are dynamic."""
+    import omni.usd
+    from pxr import UsdPhysics
+
+    stage = omni.usd.get_context().get_stage()
+    for e in range(num_envs):
+        base = prim_path.replace("{ENV_REGEX_NS}", f"/World/envs/env_{e}")
+        rails = [stage.GetPrimAtPath(f"{base}_rail_{side}").GetPath() for side in ("left", "right")]
+        for i in range(num_rungs):
+            rung = stage.GetPrimAtPath(f"{base}_rung_{i}")
+            assert rung.IsValid(), f"{base}_rung_{i} not found"
+            rel = UsdPhysics.FilteredPairsAPI.Apply(rung).CreateFilteredPairsRel()
+            for r in rails:
+                rel.AddTarget(r)
 
 
 class LadderEnv(_Env):
@@ -165,14 +202,38 @@ class LadderEnv(_Env):
             if spawn_cfg.articulation_props is not None:
                 spawn_cfg.articulation_props.enabled_self_collisions = enable_self_collision
 
-        scene_cfg.ladder = create_ladder_cfg(**self.cfg.command.ladder_config)
-
         scene_cfg.terrain = TERRAINS[self.cfg.terrain]
         scene_cfg.contact_forces = ContactSensorCfg(
             prim_path="{ENV_REGEX_NS}/Robot/.*(ankle_roll|wrist_.*)_link",
             history_length=3,
             track_air_time=True
         )
+
+        ladder_kwargs = dict(self.cfg.command.ladder_config)
+        if self.cfg.get("ladder_rung_contact_sensor", False):
+            # net contact force on every rung (only the robot can touch a rung: kinematic-kinematic and
+            # kinematic-static pairs generate no contacts), used by the eval perturbations
+            ladder_kwargs["activate_contact_sensors"] = True
+            ladder_prim = ladder_kwargs.get("prim_path", "{ENV_REGEX_NS}/Ladder")
+            scene_cfg.ladder_rung_contacts = ContactSensorCfg(prim_path=f"{ladder_prim}_rung_.*", history_length=0)
+        scene_cfg.ladder = create_ladder_cfg(**ladder_kwargs)
+        friction_drop = self.cfg.randomization.get("ladder_friction_drop", None)
+        if friction_drop is not None and friction_drop.get("enabled", True):
+            # slippery copy of the ladder for the ladder_friction_drop eval perturbation, spawned under the ground.
+            # PhysX tensor-API material writes do not keep the friction combine mode, so the low-friction "min"
+            # material has to exist at spawn time (see eval_perturbations.ladder_friction_drop)
+            mu = float(friction_drop.get("friction", 0.001))
+            slip_kwargs = dict(ladder_kwargs)
+            bp = list(slip_kwargs.get("base_position", (0.2, 0.0, 0.1)))
+            slip_kwargs.update(
+                prim_path="{ENV_REGEX_NS}/LadderSlippery",
+                base_position=(bp[0], bp[1], bp[2] - 50.0),
+                activate_contact_sensors=False,
+                color=(0.55, 0.8, 1.0),
+                physics_material=dict(static_friction=mu, dynamic_friction=mu, restitution=0.0,
+                                      friction_combine_mode="min", restitution_combine_mode="average"),
+            )
+            scene_cfg.ladder_slippery = create_ladder_cfg(**slip_kwargs)
 
         sim_cfg = sim_utils.SimulationCfg(
             dt=self.cfg.sim.isaac_physics_dt,
@@ -184,8 +245,14 @@ class LadderEnv(_Env):
         sim_cfg.physx.gpu_total_aggregate_pairs_capacity = 2**23
         sim_cfg.physx.enable_stabilization = False
 
-        self.sim, self.scene = scene.create_isaaclab_sim_and_scene(sim_cfg, scene_cfg)
+        pre_reset_fn = None
+        if ladder_kwargs.get("dynamic_rungs", False):
+            pre_reset_fn = lambda s: filter_rung_rail_collisions(  # noqa: E731
+                ladder_kwargs.get("prim_path", "{ENV_REGEX_NS}/Ladder"), int(ladder_kwargs.get("num_rungs", 20)),
+                self.cfg.num_envs)
+        self.sim, self.scene = scene.create_isaaclab_sim_and_scene(sim_cfg, scene_cfg, pre_reset_fn=pre_reset_fn)
         self.ladder = self.scene.rigid_object_collections["ladder"]
+        self.ladder_slippery = self.scene.rigid_object_collections.get("ladder_slippery", None)
 
         # set camera view for "/OmniverseKit_Persp" camera
         self.sim.set_camera_view(eye=self.cfg.viewer.eye, target=self.cfg.viewer.lookat)

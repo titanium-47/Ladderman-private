@@ -1,0 +1,10 @@
+# @package task
+# Eval env: at a random t in [1, 3] s the two rungs carrying the most contact force from the robot are removed
+# (teleported under the ground). Forces come from a contact sensor on the rungs.
+ladder_rung_contact_sensor: true
+randomization:
+  rung_removal:
+    num_remove: 2
+    force_window: 4          # physics steps (= one policy step) the force is averaged over
+    start_time_range: [1.0, 3.0]
+    freeze_ladder_obs: true

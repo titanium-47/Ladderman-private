@@ -22,7 +22,12 @@ Usage:
     python scripts/record_rollout.py expert_dir=... task.num_envs=64 nominal_ladder=true
     python scripts/record_rollout.py expert_dir=... task.num_envs=1 render_check=true   # Isaac reference image
 
-Output: <expert_dir>/rollout.npz  (+ rollout_render_<step>.png and camera params when render_check=true)
+Eval perturbations (cfg/task/eval/<name>.yaml, see active_adaptation/envs/mdp/eval_perturbations.py):
+    python scripts/record_rollout.py expert_dir=... eval_env=shaky_rungs out_dir=outputs/eval_envs/<expert>/shaky_rungs
+    The npz then also holds event_* arrays (trigger time, trigger frame, per-term details), and the summary
+    has post_event_success_rate: success among the rollouts that had not fallen before the perturbation.
+
+Output: <out_dir or expert_dir>/rollout.npz  (+ rollout_render_<step>.png and camera params when render_check=true)
 """
 import glob
 import json
@@ -76,6 +81,14 @@ def build_cfg(cfg):
         cfg.task.randomization.ladder_geometry_randomization.enabled = False
     if cfg.render_check:
         cfg.app.enable_cameras = True
+    if cfg.get("eval_env", None):
+        # eval perturbation (cfg/task/eval/<name>.yaml, `# @package task`) on top of the expert's task
+        eval_cfg = OmegaConf.load(os.path.join(REPO_ROOT, "cfg", "task", "eval", f"{cfg.eval_env}.yaml"))
+        cfg.task = OmegaConf.merge(cfg.task, eval_cfg)
+    if cfg.get("eval_overrides", None):
+        # task.* overrides on the command line are lost (cfg.task is replaced above); use e.g.
+        # +eval_overrides.randomization.shaky_rungs.amplitude_range=[0,0]
+        cfg.task = OmegaConf.merge(cfg.task, cfg.eval_overrides)
     return cfg
 
 
@@ -200,11 +213,15 @@ def main(cfg):
     eef_names = ["left_wrist_yaw_link", "right_wrist_yaw_link"]
     contact_sensor = base.scene["contact_forces"]  # ankle_roll + wrist links
 
+    event = getattr(base, "eval_event", None)  # set by the eval perturbations (eval_perturbations.py)
+    event_step = torch.full((N,), -1, dtype=torch.long, device=base.device)
+
     buf = {k: [] for k in [
         "robot_root_pos", "robot_root_quat", "robot_joint_pos",
         "ref_root_pos", "ref_root_quat", "ref_joint_pos",
         "robot_keypoints", "ref_keypoints", "eef_pos", "eef_ladder_dist", "ladder_pos", "ladder_quat",
-        "contact_force", "terminations"]}
+        "contact_force", "terminations", "ladder_slippery"]}
+    slip_ladder = getattr(base, "ladder_slippery", None)  # ladder_friction_drop swaps this copy in
 
     def record(term_flags):
         # state BEFORE the action of this step; ref = the target the policy is tracking now
@@ -221,6 +238,12 @@ def main(cfg):
         eef = cmd.contact_eef_pos_w - origins[:, None]
         buf["eef_pos"].append(eef.clone())
         lp, lq = ladder_pose_physx(ladder, N)
+        slippery = torch.zeros(N, dtype=torch.bool, device=lp.device)
+        if slip_ladder is not None:  # record the ladder that is physically in place
+            slippery = base.ladder_render_slippery.clone()
+            sp, sq = ladder_pose_physx(slip_ladder, N)
+            lp[slippery], lq[slippery] = sp[slippery], sq[slippery]
+        buf["ladder_slippery"].append(slippery)
         lp = lp - origins[:, None]
         buf["ladder_pos"].append(lp)
         buf["ladder_quat"].append(lq)
@@ -244,18 +267,22 @@ def main(cfg):
                 if term_keys else torch.zeros(N, 0, dtype=torch.bool, device=base.device)
             record(flags)
             frame = len(buf["robot_root_pos"]) - 1  # npz frame index of the state just recorded
+            if event is not None:
+                event_step[(event_step < 0) & event["triggered"]] = frame
             if cfg.render_check and frame in cfg.render_steps:
                 for _ in range(3):  # let the renderer settle
                     base.render("rgb_array")
                 renders[frame] = base.render("rgb_array")
             if geom_report is None:  # after the first sim step the Isaac Lab buffers are in sync with PhysX
                 geom_report = ladder_geometry_check(base, ladder_size, ladder_names)
-            done = nxt["done"].reshape(N)
+            # terminations are diagnostics only (no reset); stop only when every clip has ended
+            truncated = nxt["truncated"].reshape(N)
             td = step_mdp(td)
-            if done.all():
+            if truncated.all():
                 break
 
-    arr = {k: torch.stack(v, 1).float().cpu().numpy() for k, v in buf.items() if k != "terminations"}
+    arr = {k: torch.stack(v, 1).float().cpu().numpy() for k, v in buf.items() if k not in ("terminations", "ladder_slippery")}
+    arr["ladder_slippery"] = torch.stack(buf["ladder_slippery"], 1).cpu().numpy()  # [N, T] friction-drop ladder in place
     arr["terminations"] = torch.stack(buf["terminations"], 1).cpu().numpy()  # [N, T, K]
     ladder_moved = float(np.abs(arr["ladder_pos"] - arr["ladder_pos"][:, :1]).max())
     pelvis_z_err = arr["ref_root_pos"][..., 2] - arr["robot_root_pos"][..., 2]  # [N, T]
@@ -272,6 +299,17 @@ def main(cfg):
     ref_peak_height = arr["ref_root_pos"][0, :, 2].max() - arr["ref_root_pos"][0, 0, 2]
     term_any = arr["terminations"].any(1)  # [N, K] would the training termination have fired
     kp_err = np.linalg.norm(arr["robot_keypoints"] - arr["ref_keypoints"], axis=-1).mean(-1)  # [N, T]
+
+    ev = {}
+    if event is not None:
+        ev = {f"event_{k}": v.float().cpu().numpy() if v.dtype != torch.long else v.cpu().numpy()
+              for k, v in event.items() if isinstance(v, torch.Tensor)}
+        ev["event_step"] = event_step.cpu().numpy()
+    # a fall before the perturbation is not caused by it
+    fell_before_event = fell & (fall_step < ev["event_step"]) if event is not None else np.zeros_like(fell)
+    if event is not None:
+        fell_before_event |= fell & (ev["event_step"] < 0)
+    valid_event = valid & ~fell_before_event
 
     incl = float(cfg.task.command.ladder_config.inclination_deg)
     sp = float(cfg.task.command.ladder_config.rung_spacing)
@@ -292,9 +330,35 @@ def main(cfg):
         "ladder_geometry_check": geom_report,
         "ladder_max_motion_during_episode_m": ladder_moved,
         "nominal_ladder": bool(cfg.nominal_ladder),
+        "eval_env": cfg.get("eval_env", None) or "none",
+        "seed": int(cfg.seed),
     }
+    if event is not None:
+        trig = ev["event_step"] >= 0
+        summary.update({
+            "event_name": event["name"],
+            "event_triggered_rate": float(trig.mean()),
+            "event_time_s_mean": float(ev["event_time"][trig].mean()) if trig.any() else float("nan"),
+            "fell_before_event_rate": float(fell_before_event.mean()),
+            # success among rollouts that were still up when the perturbation hit
+            "post_event_success_rate": float(success[valid_event].mean()) if valid_event.any() else float("nan"),
+            "post_event_num_rollouts": int(valid_event.sum()),
+        })
+    n_save = int(cfg.get("save_rollouts", -1))
+    n_save = N if n_save < 0 else min(n_save, N)
+    summary["num_saved_rollouts"] = n_save
+    per_rollout = dict(fell=fell, fall_step=fall_step, spawn_ejected=spawn_ejected, completed=completed,
+                       success=success, final_root_err=final_err, peak_climb=peak_height, keypoint_err=kp_err,
+                       fell_before_event=fell_before_event, **ev)
+    arr = {k: v[:n_save] for k, v in arr.items()}
+    per_rollout = {k: v[:n_save] for k, v in per_rollout.items()}
 
-    out = os.path.join(cfg.expert_dir, cfg.out_name)
+    out_dir = cfg.get("out_dir", None) or cfg.expert_dir
+    if not os.path.isabs(out_dir):
+        from hydra.utils import to_absolute_path
+        out_dir = to_absolute_path(out_dir)
+    os.makedirs(out_dir, exist_ok=True)
+    out = os.path.join(out_dir, cfg.out_name)
     np.savez_compressed(
         out,
         **arr,
@@ -306,9 +370,7 @@ def main(cfg):
         contact_body_names=np.array(contact_sensor.body_names),
         ladder_names=np.array(ladder_names),
         ladder_size=ladder_size,                  # [8, 3] as spawned; ladder_pos/quat [N, T, 8, 3/4] env-local
-        fell=fell, fall_step=fall_step, spawn_ejected=spawn_ejected, completed=completed, success=success, final_root_err=final_err,
-        peak_climb=peak_height,
-        keypoint_err=kp_err,
+        **per_rollout,
         summary=json.dumps(summary),
         camera=json.dumps(cam) if cam else "",
     )
@@ -318,7 +380,7 @@ def main(cfg):
     if renders:
         import imageio
         for step, img in renders.items():
-            p = os.path.join(cfg.expert_dir, f"rollout_render_{step}.png")
+            p = os.path.join(out_dir, f"rollout_render_{step}.png")
             imageio.imwrite(p, img)
             print(f"Saved Isaac render {p}")
 

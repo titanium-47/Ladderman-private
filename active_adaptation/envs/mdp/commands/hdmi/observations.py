@@ -257,7 +257,11 @@ class ladder_pos_b(RobotTrackObservation):
     def update(self):
         if self.noise_std > 0.0:
             self.step_noise = torch.randn_like(self.object_xy_b).clamp(-3, 3) * self.noise_std
-        object_pos_w = self.ladder.data.object_pos_w[:, self.rung_id, :3] # shape: [num_envs, 3]
+        # eval perturbations (eval_perturbations.py) may freeze the observed ladder pose
+        ladder_pos_w = getattr(self.env, "ladder_obs_pos_w", None)
+        if ladder_pos_w is None:
+            ladder_pos_w = self.ladder.data.object_pos_w
+        object_pos_w = ladder_pos_w[:, self.rung_id, :3] # shape: [num_envs, 3]
         robot_root_pos_w = self.command_manager.robot_root_pos_w # shape: [num_envs, 3]
         robot_root_quat_w = self.command_manager.robot_root_quat_w # shape: [num_envs, 4]
         robot_root_quat_w = yaw_quat(robot_root_quat_w)
@@ -297,7 +301,10 @@ class ladder_heading_b(RobotTrackObservation):
     def update(self):
         if self.noise_std > 0.0:
             self.step_noise = torch.randn_like(self.object_yaw_b).clamp(-3, 3) * self.noise_std
-        object_quat_w = self.ladder.data.object_quat_w[:, self.rung_id, :4] # shape: [num_envs, 4]
+        ladder_quat_w = getattr(self.env, "ladder_obs_quat_w", None)
+        if ladder_quat_w is None:
+            ladder_quat_w = self.ladder.data.object_quat_w
+        object_quat_w = ladder_quat_w[:, self.rung_id, :4] # shape: [num_envs, 4]
         robot_root_quat_w = self.command_manager.robot_root_quat_w # shape: [num_envs, 4]
 
         object_yaw_w = yaw_from_quat(object_quat_w)
