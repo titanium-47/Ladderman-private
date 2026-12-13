@@ -1,0 +1,26 @@
+# @package task
+# SafeFall-style damage penalties (active_adaptation/envs/mdp/rewards/damage.py), calibrated with
+# scripts/calibrate_damage.py (branch worktree-damage-penalty) on 100 nominal rollouts of incl57.0_sp0.25.
+#   python scripts/train.py algo=teacher task=teacher +task/damage=damage_penalty ...
+# The terms go into the existing `loco` group, so the number of reward groups (critic outputs) is unchanged.
+# Term weights are not tuned. Mean per-step penalties (before the weight), all terms thresholded at mean + 2 std,
+# from outputs/damage_demo/incl57.0_sp0.25 (scripts/viser_damage.py, branch worktree-damage-penalty):
+#                 unperturbed climb (200)   push rollouts that fell (425 of 500)
+#   contact          1.51                    ~92   (mostly the head, largely while lying after impact)
+#   joint reaction   0.42                    ~3
+#   joint torque     0.81                    ~4
+body_contact_sensor: true
+reward:
+  loco:
+    damage_contact:
+      weight: 1.0
+      calibration_path: assets/damage_calibration/incl57.0_sp0.25.npz
+      threshold_std: 2.0
+    damage_joint_reaction:
+      weight: 1.0
+      calibration_path: assets/damage_calibration/incl57.0_sp0.25.npz
+      threshold_std: 2.0
+    damage_joint_torque:
+      weight: 1.0
+      calibration_path: assets/damage_calibration/incl57.0_sp0.25.npz
+      threshold_std: 2.0

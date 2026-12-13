@@ -209,6 +209,10 @@ class LadderEnv(_Env):
             track_air_time=True
         )
 
+        if self.cfg.get("body_contact_sensor", False):
+            # net contact force on every robot link, used by the damage penalties (mdp/rewards/damage.py)
+            scene_cfg.body_contact_forces = ContactSensorCfg(prim_path="{ENV_REGEX_NS}/Robot/.*", history_length=0)
+
         ladder_kwargs = dict(self.cfg.command.ladder_config)
         if self.cfg.get("ladder_rung_contact_sensor", False):
             # net contact force on every rung (only the robot can touch a rung: kinematic-kinematic and
