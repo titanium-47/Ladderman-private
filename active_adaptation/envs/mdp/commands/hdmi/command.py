@@ -280,8 +280,11 @@ class RobotTracking(Command):
         env_ids = torch.arange(self.env.num_envs, device=self.ref_object_contact_left_hand.device)
         obj_idx_left = (self.ref_object_contact_left_hand.squeeze(-1) + self.ladder_contact_idx).long()
         obj_idx_right = (self.ref_object_contact_right_hand.squeeze(-1) + self.ladder_contact_idx).long()
-        object_pos_w_left_hand = self.env.ladder.data.object_pos_w[env_ids, obj_idx_left]
-        object_pos_w_right_hand = self.env.ladder.data.object_pos_w[env_ids, obj_idx_right]
+        # eval perturbations may swap in another ladder (eval_perturbations.py); default: the scene ladder
+        pose_fn = getattr(self.env, "ladder_live_pose_w", None)
+        ladder_pos_w = pose_fn()[0] if pose_fn is not None else self.env.ladder.data.object_pos_w
+        object_pos_w_left_hand = ladder_pos_w[env_ids, obj_idx_left]
+        object_pos_w_right_hand = ladder_pos_w[env_ids, obj_idx_right]
 
         self.contact_target_pos_w[:, 0] = object_pos_w_left_hand + self.contact_target_pos_offset[:, 0]
         self.contact_target_pos_w[:, 1] = object_pos_w_right_hand + self.contact_target_pos_offset[:, 1]

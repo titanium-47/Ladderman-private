@@ -1,0 +1,13 @@
+# @package task
+# Safety training env: the push lambda_reach uses to collect safety-value training data on its 37-DoF G1
+# (hj_flat_push/config/g1/flat_env_cfg.py G1FlatEnvCfg_SAFETY_ROLLOUT + hj_flat_push/mdp/events.py
+# push_by_setting_velocity). Every 4 s (4, 8, 12 s of the clip), dv_x, dv_y ~ N(0, 1) m/s independently in the
+# world frame, redrawn while outside +-3 m/s, added to the root velocity. See eval_perturbations.lambda_reach_push.
+#   python scripts/record_rollout.py expert_dir=... eval_env=safety_training
+randomization:
+  lambda_reach_push:
+    interval_s: 4.0
+    mean: [0.0, 0.0]
+    std: [1.0, 1.0]
+    saturation: [3.0, 3.0]
+    max_attempts: 10

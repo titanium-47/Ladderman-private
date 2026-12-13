@@ -1,0 +1,18 @@
+# @package task
+# Eval env: every rung oscillates side to side, x_k = a_k sin(p_k * 2 pi (t - t0)), from a random t0 in [1, 3] s.
+# a_k ~ U(0, 0.5) m and p_k ~ U(0, 1) (Hz) independently per rung (active_adaptation/envs/mdp/eval_perturbations.py).
+#   python scripts/record_rollout.py expert_dir=... eval_env=shaky_rungs
+#   python scripts/play.py task=teacher +task/eval=shaky_rungs checkpoint_path=...
+randomization:
+  shaky_rungs:
+    amplitude_range: [0.0, 0.5]
+    frequency_range: [0.0, 1.0]
+    axis: lateral            # lateral = along the rung (side to side); fore_aft = horizontal, towards the robot
+    start_time_range: [1.0, 3.0]
+    freeze_ladder_obs: true
+command:
+  ladder_config:
+    # the GPU pipeline has no kinematic velocities: dynamic (1000 kg, no gravity) rungs, held / driven every
+    # physics step, so the moving rungs drag the hands and feet through friction (see eval_perturbations.py)
+    dynamic_rungs: true
+    dynamic_rung_mass: 1000.0

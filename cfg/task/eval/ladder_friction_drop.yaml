@@ -1,0 +1,11 @@
+# @package task
+# Eval env: at a random t in [1, 3] s the friction of the whole ladder (rungs + rails) drops to 0.001.
+# The scene spawns a slippery copy of the ladder (friction 0.001, friction_combine_mode=min) under the ground
+# and swaps it in at the drop. With "min" the robot-ladder contact friction is min(robot, 0.001) = 0.001,
+# whatever the robot's own friction is (its links use "average", which has a lower PhysX priority than "min").
+# Before the drop the ladder is exactly the training one. See eval_perturbations.ladder_friction_drop.
+randomization:
+  ladder_friction_drop:
+    friction: 0.001
+    start_time_range: [1.0, 3.0]
+    freeze_ladder_obs: true
