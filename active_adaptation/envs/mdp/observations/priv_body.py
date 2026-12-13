@@ -116,3 +116,38 @@ class body_height(Observation):
 
     def symmetry_transforms(self):
         return sym_utils.cartesian_space_symmetry(self.asset, self.body_names, sign=(1,))
+
+
+class ground_contact_margin(Observation):
+    """Safety margin for reachability / safe RL: +1 if any monitored link origin is within `contact_height` of the
+    ground (the robot is on the floor), else -1. Shape (N, 1); > 0 = failure.
+
+    Port of lambda_reach's `_safety_signal_contact`. lambda_reach reads a torso contact sensor; the LadderMan scene
+    only has contact sensors on the ankles and wrists, so a link counts as touching when its origin is low. The feet
+    (ankle_pitch / ankle_roll links) are excluded: their origins sit below 0.12 m in a normal stance.
+
+    Use it as an extra (e.g. critic-only) observation group, e.g. `+task.observation.safety_.ground_contact_margin={}` (a group name ending in
+    "_" is kept even when the policy does not read it, and is not VecNorm-normalized; scripts/helpers.py).
+    """
+
+    def __init__(self, env, contact_height: float = 0.12, body_names: str = ".*",
+                 exclude_body_names: str | None = ".*ankle_.*_link"):
+        super().__init__(env)
+        self.asset: Articulation = self.env.scene["robot"]
+        self.contact_height = contact_height
+        ids, names = self.asset.find_bodies(body_names)
+        excluded = set(self.asset.find_bodies(exclude_body_names)[1]) if exclude_body_names else set()
+        keep = [(i, n) for i, n in zip(ids, names) if n not in excluded]
+        if not keep:
+            raise ValueError("ground_contact_margin monitors no link: check body_names / exclude_body_names")
+        self.body_ids = torch.tensor([i for i, _ in keep], device=self.device)
+        self.body_names = [n for _, n in keep]
+
+    def compute(self) -> torch.Tensor:
+        pos = self.asset.data.body_pos_w[:, self.body_ids]
+        height = pos[..., 2] - self.env.get_ground_height_at(pos)
+        hit = (height < self.contact_height).any(dim=-1, keepdim=True)
+        return hit.float() * 2.0 - 1.0
+
+    def symmetry_transforms(self):
+        return sym_utils.SymmetryTransform(perm=torch.arange(1), signs=[1])
