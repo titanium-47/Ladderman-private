@@ -244,6 +244,8 @@ class _Env(EnvBase):
 
         self.termination_funcs = OrderedDict()
         for key, params in self.cfg.termination.items():
+            if params is None:  # `<name>: null` disables a termination inherited from a base config
+                continue
             term_cls = mdp.Termination.registry[key]
             term_func = term_cls(env=self, **params)
             self.termination_funcs[key] = term_func
