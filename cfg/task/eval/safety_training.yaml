@@ -3,6 +3,9 @@
 # (hj_flat_push/config/g1/flat_env_cfg.py G1FlatEnvCfg_SAFETY_ROLLOUT + hj_flat_push/mdp/events.py
 # push_by_setting_velocity). Every 4 s (4, 8, 12 s of the clip), dv_x, dv_y ~ N(0, 1) m/s independently in the
 # world frame, redrawn while outside +-3 m/s, added to the root velocity. See eval_perturbations.lambda_reach_push.
+# The only failure termination is ground contact + 1 s (ground_contact_timeout: a non-foot link origin within
+# 0.12 m of the ground, then 1 s more). The expert's tracking terminations are disabled (null); the time limits
+# (clip end, max episode length) still truncate the episode.
 #   python scripts/record_rollout.py expert_dir=... eval_env=safety_training
 randomization:
   lambda_reach_push:
@@ -11,3 +14,14 @@ randomization:
     std: [1.0, 1.0]
     saturation: [3.0, 3.0]
     max_attempts: 10
+termination:
+  cum_body_pos_error: null
+  cum_body_ori_error: null
+  cum_body_z_error: null
+  cum_foot_both_lost_contact: null
+  cum_foot_any_lost_contact: null
+  cum_body_pos_error_local: null
+  cum_body_ori_error_local: null
+  cum_ladder_lost_contact_steps: null
+  ground_contact_timeout:
+    delay_s: 1.0

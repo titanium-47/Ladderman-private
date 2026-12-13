@@ -233,3 +233,30 @@ class cum_ladder_lost_contact_steps(_cum_error_mixin, RobotTrackTermination):
         lost_contact = lost_contact_left | lost_contact_right
         self.error[:] = 2 * lost_contact.float()
         super().update()
+
+class ground_contact_timeout(RobotTrackTermination):
+    """Terminate `delay_s` after the robot first touches the ground: ground_contact_margin (observations.priv_body,
+    a non-foot link origin within `contact_height` of the ground) goes positive at step k, the episode ends at step
+    k + delay_s / step_dt. The clock is latched: bouncing back up after the first contact does not reset it, so the
+    policy gets `delay_s` of post-impact experience (to learn to land softly) but cannot get up and carry on.
+    """
+
+    def __init__(self, env, delay_s: float = 1.0, contact_height: float = 0.12, body_names: str = ".*",
+                 exclude_body_names: str | None = ".*ankle_.*_link"):
+        super().__init__(env)
+        from active_adaptation.envs.mdp.observations.priv_body import ground_contact_margin
+        self.margin = ground_contact_margin(env, contact_height, body_names, exclude_body_names)
+        self.delay_steps = max(0, int(round(float(delay_s) / float(env.step_dt))))
+        self.since_contact = torch.full((self.num_envs,), -1, dtype=torch.long, device=self.device)  # -1 = no contact yet
+
+    def update(self):
+        touched = self.since_contact >= 0
+        self.since_contact[touched] += 1
+        first = ~touched & (self.margin.compute()[:, 0] > 0)
+        self.since_contact[first] = 0
+
+    def reset(self, env_ids):
+        self.since_contact[env_ids] = -1
+
+    def __call__(self):
+        return (self.since_contact >= self.delay_steps).unsqueeze(-1)
