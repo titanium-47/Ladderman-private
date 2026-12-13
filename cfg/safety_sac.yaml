@@ -1,0 +1,66 @@
+# scripts/safety_methods/train_sac.py: SAC safety policy + Q (-> V) for safety methods M3 (damage) / M4 (HJ backup).
+defaults:
+  - record
+  - _self_
+
+hydra:
+  run:
+    dir: ${out_dir}/hydra/${now:%Y-%m-%d_%H-%M-%S}
+
+expert_dir: outputs/teachers/paper12/incl57.0_sp0.25
+eval_env: safety_training
+method: m3                 # m3 | m4
+dataset_dir: ???
+out_dir: ???
+run_name: v1
+seed: 0
+total_env_steps: 2_000_000_000
+max_hours: null
+max_episode_steps: 250     # 5 s from the reset state (one push of the env at 4 s); truncated, bootstrapped
+min_history: 9             # reset frames are >= this many steps into their recorded episode
+min_remaining: 40          # ... with this many reference-clip steps left
+save_every_s: 900
+log_every_s: 60
+snapshot_every_steps: 250_000_000
+task:
+  num_envs: 4096
+
+sac:                       # active_adaptation/safety_methods/sac.py (FlashSAC critic defaults, PR #4)
+  batch_size: 2048
+  updates_per_step: 2
+  learning_starts: 100_000
+  critic_warmup_updates: 2000   # critic-only updates first (the actor starts as the expert's copy)
+  actor_update_period: 2
+  actor_lr: 1.0e-4
+  critic_lr: 3.0e-4
+  tau: 0.01
+  max_grad_norm: 1.0
+  temp_initial_value: 0.01
+  temp_target_sigma: 0.25
+  critic_hidden_dim: 256
+  critic_num_blocks: 2
+  num_bins: 101
+  buffer_size: 2_000_000
+  action_clip: 3.0
+  value_hidden: [512, 512, 256]
+  value_samples: 4
+sac_m3:
+  target: sac
+  terminate: env           # the env's termination: 1 s after ground contact
+  gamma: 0.99
+  v_min: -5.0
+  v_max: 5.0
+sac_m4:
+  target: hj
+  terminate: first_contact # l(s') < 0 is absorbing
+  gamma: 0.995
+  v_min: -1.05
+  v_max: 1.05
+
+wandb:
+  project: ladderman
+  entity: null
+  group: safety_methods
+  mode: online
+  name: null
+  tags: [safety_methods]

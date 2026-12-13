@@ -57,7 +57,7 @@ def reset_candidates(ds: SafetyDataset, min_history: int = 9, min_remaining: int
     """[M, 2] (t, n) frames to reset into: not on the ground (margin <= 0), at least `min_history` steps into the
     episode (so the observation histories are real recorded frames), at least `min_remaining` steps of reference clip
     left, and not the last frame of the recording."""
-    ep_t, margin, clip_t = np.asarray(ds.np("ep_t")), np.asarray(ds.np("margin")), np.asarray(ds.np("clip_t"))
+    ep_t, margin, clip_t = np.asarray(ds.arr("ep_t")), np.asarray(ds.arr("margin")), np.asarray(ds.arr("clip_t"))
     clip_len = int(ds.meta["clip_len"][0])
     ok = (margin <= 0) & (ep_t >= min_history) & (clip_t < clip_len - min_remaining)
     ok[-1] = False

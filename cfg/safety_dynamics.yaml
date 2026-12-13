@@ -1,0 +1,25 @@
+# scripts/safety_methods/train_dynamics.py: 5-step-history dynamics model on the expert dataset (no reference inputs).
+hydra:
+  run:
+    dir: ${out_dir}/hydra/${now:%Y-%m-%d_%H-%M-%S}
+dataset_dir: ???
+out_dir: ???
+run_name: v1
+seed: 0
+history: 5
+hidden: [1024, 1024, 512]
+lr: 3.0e-4
+weight_decay: 1.0e-5
+batch_size: 4096
+steps: 100000
+val_frac: 0.1
+rollout_steps: 25
+log_every: 200
+eval_every: 10000
+wandb:
+  project: ladderman
+  entity: null
+  group: safety_methods
+  mode: online
+  name: null
+  tags: [safety_methods]

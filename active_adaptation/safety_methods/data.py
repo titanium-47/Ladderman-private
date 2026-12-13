@@ -28,14 +28,14 @@ class SafetyDataset:
         self.layout = ObsLayout.from_dict(self.meta["obs_layout"])
         self._cache: Dict[str, np.ndarray] = {}
 
-    def np(self, key: str) -> np.ndarray:
+    def arr(self, key: str) -> np.ndarray:
         """[T, N, ...] memory-mapped array."""
         if key not in self._cache:
             self._cache[key] = np.load(os.path.join(self.path, f"{key}.npy"), mmap_mode="r")
         return self._cache[key]
 
     def torch(self, key: str, device="cpu", dtype=None) -> torch.Tensor:
-        x = torch.from_numpy(np.ascontiguousarray(self.np(key)))
+        x = torch.from_numpy(np.ascontiguousarray(self.arr(key)))
         return x.to(device=device, dtype=dtype) if dtype is not None else x.to(device)
 
     def noref_obs(self, groups: Sequence[str], dtype=np.float32, chunk: int = 100) -> np.ndarray:
@@ -44,14 +44,14 @@ class SafetyDataset:
         D = sum(len(i) for i in idx.values())
         out = np.empty((self.T, self.N, D), dtype=dtype)
         for s in range(0, self.T, chunk):
-            parts = [np.asarray(self.np(f"obs_{g}")[s:s + chunk][..., idx[g]], dtype=dtype) for g in groups]
+            parts = [np.asarray(self.arr(f"obs_{g}")[s:s + chunk][..., idx[g]], dtype=dtype) for g in groups]
             out[s:s + chunk] = np.concatenate(parts, -1)
         return out
 
     # ------------------------------------------------------------------ segmentation
     def episode_end(self) -> np.ndarray:
         """[T, N] int: the last frame index (t) of each frame's episode within the recording (inclusive)."""
-        done = np.asarray(self.np("terminated")) | np.asarray(self.np("truncated"))   # step t -> t+1 ended it
+        done = np.asarray(self.arr("terminated")) | np.asarray(self.arr("truncated"))   # step t -> t+1 ended it
         T, N = done.shape
         end = np.empty((T, N), dtype=np.int64)
         nxt = np.full(N, T - 1)
@@ -66,7 +66,7 @@ class SafetyDataset:
         end = self.episode_end()
         if not split_at_push:
             return end
-        push = np.asarray(self.np("push_in_step"))  # the push is applied during the step t -> t+1
+        push = np.asarray(self.arr("push_in_step"))  # the push is applied during the step t -> t+1
         T, N = push.shape
         seg = np.empty_like(end)
         nxt = end[T - 1].copy()
@@ -79,4 +79,4 @@ class SafetyDataset:
 
 def frame_valid(ds: SafetyDataset) -> np.ndarray:
     """[T, N] bool: frames with real observations (not a reset frame)."""
-    return np.asarray(ds.np("ep_t")) > 0
+    return np.asarray(ds.arr("ep_t")) > 0
