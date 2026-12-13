@@ -45,11 +45,11 @@ def load_state(ds: SafetyDataset):
 
 
 class DynamicsModel(nn.Module):
-    def __init__(self, in_dim, out_dim, hidden):
+    def __init__(self, in_dim, out_dim, hidden, dropout=0.0):
         super().__init__()
         layers, d = [], in_dim
         for h in hidden:
-            layers += [nn.Linear(d, h), nn.LayerNorm(h), nn.SiLU()]
+            layers += [nn.Linear(d, h), nn.LayerNorm(h), nn.SiLU()] + ([nn.Dropout(dropout)] if dropout > 0 else [])
             d = h
         layers.append(nn.Linear(d, out_dim))
         self.net = nn.Sequential(*layers)
@@ -102,7 +102,7 @@ def main(cfg):
     sa_mean, sa_std, c_mean, c_std, d_mean, d_std = (x.to(dev) for x in (sa_mean, sa_std, c_mean, c_std, d_mean, d_std))
     tr_idx, va_idx = tr_idx.to(dev), va_idx.to(dev)
     in_dim = H * (S + A) + C
-    model = DynamicsModel(in_dim, S, list(cfg.hidden)).to(dev)
+    model = DynamicsModel(in_dim, S, list(cfg.hidden), float(cfg.dropout)).to(dev)
     opt = torch.optim.AdamW(model.parameters(), lr=float(cfg.lr), weight_decay=float(cfg.weight_decay))
     steps = int(cfg.steps)
     sched = torch.optim.lr_scheduler.CosineAnnealingLR(opt, steps, eta_min=float(cfg.lr) * 0.05)
@@ -127,7 +127,7 @@ def main(cfg):
     @torch.no_grad()
     def evaluate():
         model.eval()
-        sel = va_idx[torch.randperm(len(va_idx), device=dev)[:50000]]
+        sel = va_fixed
         t, n = sel[:, 0], sel[:, 1]
         err = model(inputs(t, n)) - target(t, n)
         out = {"val_mse_norm": float((err ** 2).mean())}
@@ -161,9 +161,10 @@ def main(cfg):
         model.train()
         return out
 
+    va_fixed = va_idx[torch.randperm(len(va_idx), generator=torch.Generator().manual_seed(1))[:50000].to(dev)]
     t0 = time.time()
     B = int(cfg.batch_size)
-    ev = {}
+    ev, best = {}, float("inf")
     for step in range(1, steps + 1):
         sel = tr_idx[torch.randint(len(tr_idx), (B,), device=dev)]
         t, n = sel[:, 0], sel[:, 1]
@@ -180,7 +181,11 @@ def main(cfg):
             run.log({f"dynamics/{k}": v for k, v in ev.items()} | {"step": step})
             print(f"[dynamics] step {step} ({(time.time() - t0) / 60:.1f} min): " +
                   " ".join(f"{k}={v:.4g}" for k, v in ev.items()), flush=True)
+            if ev["val_mse_norm"] >= best:
+                continue
+            best = ev["val_mse_norm"]   # keep the best validation checkpoint (the model overfits with long training)
             atomic_save({"model": model.state_dict(), "in_dim": in_dim, "state_dim": S, "hidden": list(cfg.hidden),
+                         "dropout": float(cfg.dropout),
                          "history": H, "state_parts": STATE_PARTS, "state_sizes": sizes,
                          "sa_mean": sa_mean.cpu(), "sa_std": sa_std.cpu(), "ctx_mean": c_mean.cpu(), "ctx_std": c_std.cpu(),
                          "delta_mean": d_mean.cpu(), "delta_std": d_std.cpu(), "val": ev, "step": step,
@@ -188,7 +193,7 @@ def main(cfg):
                          "note": "input [s,a] x history (oldest first) + ladder context; output normalized s_{t+1}-s_t"},
                         os.path.join(out_dir, "dynamics.pt"))
     with open(os.path.join(out_dir, "dynamics_metrics.json"), "w") as f:
-        json.dump({"data": info, "val": ev}, f, indent=1)
+        json.dump({"data": info, "val_last": ev, "best_val_mse_norm": best}, f, indent=1)
     run.summary.update({f"dynamics/final_{k}": v for k, v in ev.items()})
     run.finish()
 

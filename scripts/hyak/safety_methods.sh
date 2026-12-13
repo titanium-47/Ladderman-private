@@ -16,7 +16,7 @@
 set -euo pipefail
 cd "$(dirname "${BASH_SOURCE[0]}")/../.."
 
-STAGE="${1:?stage: m1 | m2 | mixcheck | dataset | values | m3 | m4 | smoke}"; shift
+STAGE="${1:?stage: m1 | m2 | mixcheck | dataset | values | dynamics | m3 | m4 | smoke}"; shift
 SM_ROOT="${SM_ROOT:-/mmfs1/gscratch/scrubbed/sidhraja/ladderman/safety_methods}"
 EXPERT="${EXPERT:-outputs/teachers/paper12/incl57.0_sp0.25}"
 NAME="$(basename "${EXPERT}")"
@@ -61,6 +61,11 @@ case "${STAGE}" in
         python scripts/safety_methods/train_dynamics.py dataset_dir="${DATASET}" out_dir="${SM_ROOT}/dynamics/${RUN}" \
             wandb.mode="${WANDB_MODE}" "$@"
         for d in values dynamics; do mkdir -p "${PERSIST}/${d}/${RUN}"; cp -f "${SM_ROOT}/${d}/${RUN}"/*.pt "${SM_ROOT}/${d}/${RUN}"/*.json "${PERSIST}/${d}/${RUN}/" 2>/dev/null || true; done
+        ;;
+    dynamics)
+        python scripts/safety_methods/train_dynamics.py dataset_dir="${DATASET}" out_dir="${SM_ROOT}/dynamics/${RUN}" \
+            wandb.mode="${WANDB_MODE}" "$@"
+        mkdir -p "${PERSIST}/dynamics/${RUN}"; cp -f "${SM_ROOT}/dynamics/${RUN}"/*.pt "${SM_ROOT}/dynamics/${RUN}"/*.json "${PERSIST}/dynamics/${RUN}/" 2>/dev/null || true
         ;;
     m3|m4)
         D="${SM_ROOT}/${STAGE}_$([[ ${STAGE} == m3 ]] && echo sac_damage || echo sac_hj)/${RUN}"

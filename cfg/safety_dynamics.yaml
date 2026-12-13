@@ -9,13 +9,14 @@ seed: 0
 history: 5
 hidden: [1024, 1024, 512]
 lr: 3.0e-4
-weight_decay: 1.0e-5
+weight_decay: 1.0e-2
+dropout: 0.1
 batch_size: 4096
-steps: 100000
+steps: 60000
 val_frac: 0.1
 rollout_steps: 25
 log_every: 200
-eval_every: 10000
+eval_every: 2500
 wandb:
   project: ladderman
   entity: null
