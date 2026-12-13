@@ -35,7 +35,9 @@ class SafetyDataset:
         return self._cache[key]
 
     def torch(self, key: str, device="cpu", dtype=None) -> torch.Tensor:
-        x = torch.from_numpy(np.ascontiguousarray(self.arr(key)))
+        """The whole array, read into memory (np.ascontiguousarray would keep the memmap: every later index of the
+        tensor would then be a random read from the dataset files, very slow on GPFS)."""
+        x = torch.from_numpy(np.array(self.arr(key), copy=True))
         return x.to(device=device, dtype=dtype) if dtype is not None else x.to(device)
 
     def noref_obs(self, groups: Sequence[str], dtype=np.float32, chunk: int = 100) -> np.ndarray:

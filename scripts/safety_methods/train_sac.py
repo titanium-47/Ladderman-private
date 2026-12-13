@@ -137,11 +137,18 @@ def main(cfg):
     slot, last_save, last_log = "a", time.time(), time.time()
     total = int(cfg.total_env_steps)
     upd_info = {}
+    prof, prof_steps = {"act": 0.0, "step": 0.0, "store": 0.0, "update": 0.0}, 0
+    def tick():
+        torch.cuda.synchronize()
+        return time.perf_counter()
     while env_steps < total:
+        t_a = tick()
         with torch.no_grad():
             y = algo.act(obs)
             hold = (robot.data.joint_pos[:, am.joint_ids] - q_def) / scale
+            t_b = tick()
             out = renv.step(hold + y)
+        t_c = tick()
         next_obs = masker.noref_vector(out["td_next"].get)
         rew = out["reward"][:, dmg_idx]
         l, l_next = -out["l"], -out["l_next"]
@@ -159,12 +166,17 @@ def main(cfg):
         obs = masker.noref_vector(renv.td.get)
         if done.any():
             v0[done] = algo.value_of(obs[done])
+        t_d = tick()
         # updates
         if replay.size >= int(sac_cfg.learning_starts):
             warm = algo.update_step < int(sac_cfg.critic_warmup_updates)
             for _ in range(int(sac_cfg.updates_per_step)):
                 upd_info = algo.update(replay, train_actor=not warm)
             upd_info["critic_warmup"] = float(warm)
+        t_e = tick()
+        for k, dt in zip(("act", "step", "store", "update"), (t_b - t_a, t_c - t_b, t_d - t_c, t_e - t_d)):
+            prof[k] += dt
+        prof_steps += 1
         now = time.time()
         if now - last_log > float(cfg.log_every_s):
             last_log = now
@@ -182,7 +194,12 @@ def main(cfg):
                 if 0 < fell.sum() < len(a):
                     info["episode/V0_failed"] = float(vv[fell > 0].mean())
                     info["episode/V0_survived"] = float(vv[fell == 0].mean())
+            tot = sum(prof.values()) + 1e-9
+            info.update({f"time/{k}_frac": v / tot for k, v in prof.items()})
+            info["time/s_per_vec_step"] = tot / max(1, prof_steps)
             info = {k: v for k, v in info.items() if v is not None}
+            print("[sac] time fractions " + " ".join(f"{k}={v / tot:.2f}" for k, v in prof.items()) + f" total={tot:.1f}s", flush=True)
+            prof, prof_steps = {k: 0.0 for k in prof}, 0
             run.log(info, step=env_steps)
             s = " ".join(f"{k.split('/')[-1]}={v:.4g}" for k, v in info.items()
                          if k in ("episode/terminated_rate", "episode/damage_return", "episode/V0_mean", "sac/q_mean",
