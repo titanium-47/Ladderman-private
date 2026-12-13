@@ -1,0 +1,86 @@
+# slurm_wrangler project config (https://github.com/titanium-47/Slurm-Wrangler).
+#
+# Runs LadderMan on Hyak inside an Isaac Lab apptainer image, from a conda env on /mmfs1.
+# The env mirrors the local `bash setup.sh` install: Isaac Sim 4.5.0, Isaac Lab v2.2.0 and
+# Python 3.10. The image (stock Isaac Lab 2.3.2, Isaac Sim 5.1) is only a system base with
+# the Vulkan/GL libraries Isaac Sim needs. Its own /isaac-sim is never used.
+#
+# One-time setup (re-run when setup.py or the Isaac pins change):
+#   sw run --race --time 6:00:00 -- bash scripts/hyak/setup_env.sh
+#
+# Then submit jobs. ALWAYS pass --race: it queues one copy per `defaults.targets` entry, and
+# the first to start cancels the rest.
+#   sw run --race -- python scripts/train.py algo=teacher task=teacher task.command.ladder_config.inclination_deg=60.0
+#   sw run --race -- bash scripts/train_teachers.sh 60.0 62.7
+#   sw status ; sw logs <jobid> -f ; sw cancel <jobid>
+# Outputs go to outputs/<date>/... (Hydra) under persistent storage:
+#   <storage_root>/projects/ladderman/persist/outputs
+name: ladderman
+
+image:
+  kind: prebuilt
+  sif_remote: "{image_dir}/isaac-lab_2.3.2.sif"
+
+vars:
+  image_dir: /gscratch/weirdlab/sidhraja/apptainer
+  env_dir: "{container:project_dir}/env"            # miniforge3/ + IsaacLab/ (persistent)
+  conda_env: "{container:project_dir}/env/miniforge3/envs/ladderman"
+
+# The synced code is bound here. setup_env.sh installs ladderman editable from this path, so
+# every job imports the snapshot sw just synced.
+workdir: /workspace/ladderman
+
+sync:
+  respect_gitignore: true        # skips thirdparty/ (local conda + IsaacLab), outputs/, wandb/
+  respect_dockerignore: true
+  exclude: ["/.claude"]
+
+persist: [outputs, outputs_play, exports]
+
+env:
+  LADDERMAN_ENV: "{env_dir}"
+  CONDA_PREFIX: "{conda_env}"
+  PATH: "{conda_env}/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
+  # The base image sets these for its own Isaac Lab 2.3 / Isaac Sim 5.1. Point them at ours.
+  ISAACLAB_PATH: "{env_dir}/IsaacLab"
+  OMNI_SERVER: https://omniverse-content-production.s3-us-west-2.amazonaws.com/Assets/Isaac/4.5
+  RESOURCE_NAME: IsaacSim
+  ACCEPT_EULA: "Y"
+  PRIVACY_CONSENT: "Y"
+  OMNI_KIT_ACCEPT_EULA: "YES"
+
+# Isaac Sim shader/compute caches, staged node-local and written back after each job
+# (HOME inside sw jobs is /sw_home).
+cache:
+  - {container: /sw_home/.cache/ov, host_slug: isaac/ov, writeback: true}
+  - {container: /sw_home/.nv/ComputeCache, host_slug: isaac/computecache, writeback: true}
+  - {container: /sw_home/.local/share/ov/data, host_slug: isaac/ovdata, writeback: true}
+
+launcher: plain
+
+defaults:
+  cluster: hyak
+  gpus: 1
+  cpus_per_gpu: 6
+  time: "24:00:00"
+  # Used without --race. Also the base that every race target below overrides.
+  partition: gpu-l40s
+  account: weirdlab
+  qos: normal
+  constraint: ""                 # override sw's built-in hyak 'a40|a100' (ckpt-only) constraint
+  # `sw run --race` targets: every L40S / L40 partition this user can submit to (checked with
+  # `hyakalloc` + `sbatch --test-only`). A SLURM job has one account, hence one entry per
+  # (partition, account) pair. Order = submission order.
+  # Caveats:
+  #  - cse/gpu-l40s caps jobs at 24h (MaxWall). A rejected sbatch aborts sw's race loop, so
+  #    it is listed last. For --time > 24:00:00 the other targets are still queued first.
+  #  - ckpt-all is preemptible (sw auto-requeues). After a race the job stays on the winning
+  #    partition, so a ckpt winner can be preempted repeatedly. Make training resume from
+  #    the latest checkpoint.
+  targets:
+    - {partition: gpu-l40s, account: weirdlab}
+    - {partition: gpu-l40s, account: stf}
+    - {partition: gpu-l40,  account: weirdlab}
+    - {partition: gpu-l40,  account: stf}
+    - {partition: ckpt-all, account: ckpt-weirdlab, qos: ckpt-gpu, constraint: "l40s|l40"}
+    - {partition: gpu-l40s, account: cse}

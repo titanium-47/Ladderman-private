@@ -1,0 +1,49 @@
+# scripts/safety_methods/train_ppo.py: safety methods M1 (expert + damage penalty) and M2 (expert + DOHJ avoid advantage).
+# task / algo come from <expert_dir>/cfg.yaml (record_rollout.build_cfg) + cfg/task/eval/safety_training.yaml.
+defaults:
+  - record
+  - _self_
+
+hydra:
+  run:
+    dir: ${out_dir}/hydra/${now:%Y-%m-%d_%H-%M-%S}
+
+expert_dir: outputs/teachers/paper12/incl57.0_sp0.25
+eval_env: safety_training
+method: m1                 # m1 | m2
+mode: train                # train | check_mixing (roll out the expert, no learning; damage / push mixing per batch)
+out_dir: ???
+run_name: v1
+seed: 0
+max_iters: 10000           # fine-tuning iterations (4096 envs x 32 steps each)
+save_interval: 250
+print_interval: 50
+max_hours: null            # save and exit after this long (null = run to max_iters)
+check_iters: 300           # mode=check_mixing
+random_episode_offset: false   # first episode only: episode_length_buf ~ U[0, push interval) (desynchronized pushes)
+
+task:
+  num_envs: 4096
+
+algo_common:
+  load_noise_scale: null   # keep the expert's learned action std (the teacher default resets it to 0.5 on load)
+  w_exp: 0.5
+  w_aux: 0.5
+  adv_norm: batch          # batch | ema (see check_mixing)
+  critic_warmup_iters: 50
+algo_m1:
+  aux: damage
+  aux_group: damage
+algo_m2:
+  aux: avoid
+  margin_key: safety_
+  avoid_gamma: 0.995
+  avoid_lam: 0.95
+
+wandb:
+  project: ladderman
+  entity: null
+  group: safety_methods
+  mode: online             # online | offline | disabled
+  name: null
+  tags: [safety_methods]
