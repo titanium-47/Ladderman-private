@@ -371,3 +371,18 @@ heads). Persisted to `outputs/safety_methods/incl57.0_sp0.25/m4_simdist/v1/`.
 6. **Domain randomization (partial).** The expert's DR covers body mass, materials (friction), COM and joint offsets.
    It has no joint stiffness / damping / joint friction randomization (SimDist Table IV).
 7. **Perception.** SimDist's height-map CNN has no counterpart; the ladder poses are a fixed context vector.
+
+## Smoke tests (gpunode L40S, 2026-12-13)
+- **Collection**, 64 envs × 2 shards × 300 steps:
+  - 8.8% noisy frames; 176 episodes ended.
+  - Exact-reset check: the recorded reset states match the expert dataset to ≤ 5e-7, so the pre-reset expert prefix
+    lines up.
+- **Dynamics**, 300 steps each (`dyn_k0`, `dyn_k25`): both train and save.
+- **Heads**, 500 steps:
+  - FK margin = recorded margin on 100% of frames.
+  - The v_mc and bc checks run.
+  - `TorchFK` now parses the URDF with the stdlib, because the cluster env has no yourdfpy. Its joints are identical
+    to yourdfpy's.
+- **Deployment**, `expert,expert_sv_m4,expert_sv_mppi_m4` with 6 episodes on safety_training and the smoke models:
+  - The alarm switched all 6 planner episodes, and the planner acted on average 131 steps per episode.
+  - The smoke models are untrained (300 steps on 38k frames), so the planner's fall rate there (6/6) says nothing.
