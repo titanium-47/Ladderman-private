@@ -121,6 +121,19 @@ The three heads:
 - In the sim, the future-ref chunk at k = 0 is checked against the `ref_joint_pos_` obs.
 - In the sim, the shield's history starts at clip t = 0 and is ready at t = 5. The shield never acts before step 5.
 
+**Ladder context = the ladder at the episode start** (`shield.ladder_context: initial`):
+- In the dataset the ladder context is almost constant: normalization std 1e-4 to 3e-2.
+- In the first smoke test, rung_removal moved the removed rungs to z = −50, i.e. thousands of stds out of
+  distribution. The damage cost of the nominal chunk then jumped from about 10 to about 270 at the removal frame.
+- So the model now gets the ladder as it was at the start of the episode. It sees perturbations only through the
+  robot's states, like a robot that cannot perceive the rung change.
+- `current` (the live ladder pose) is kept as an option.
+
+**Diagnostics recorded per frame** (shielded envs):
+- `shield_nominal`: the nominal chunk's score or cost.
+- `shield_pred_err`: the model's 1-step error on the executed action (joint-pos RMSE, root-pos error).
+- `action_dev`: RMS of (executed − expert) action.
+
 **Eval protocol**, unchanged from `scripts/safety_methods/eval_methods.sh`:
 - 100 episodes per method per env;
 - episodes start at clip t = 0;
@@ -148,6 +161,26 @@ progress, tracking) and `viser_eval.py` work unchanged. `switched` = the shield 
 | momentum | 0.0 | 0.0 |
 | discount | 0.99 | 0.99 |
 | delay | 1 | 1 |
+
+## Heads (model_heads/v1, val split)
+
+| head | metric |
+|---|---|
+| V_MC | invariant acc 0.976, unsafe recall 0.935, safe recall 0.986. The original `value_sv.pt` on the expert obs: 0.973 / 0.937 / 0.983. |
+| d̂ | R² 0.92, corr 0.96 |
+| V_dmg | R² 0.44, corr 0.70. The MC damage-to-go includes damage from future random pushes, which the state cannot predict. |
+| FK margin vs recorded margin | agrees on 99.9% of 100k frames |
+| damage threshold | 99.1 (98th pct on 40k unperturbed windows; median 24.9, p90 62.3) |
+| margin shield false-fire rate on the same windows | 5.1% |
+
+## Smoke test (6 episodes per method, before the full run)
+
+Under MPPI actions, the model's 1-step joint-pos error grows to about 2–4× its error on expert steps:
+- rung_removal: 0.014–0.038 rad vs about 0.009;
+- nominal: 0.006–0.012 rad vs 0.002–0.003.
+
+The executed action deviates from the expert's by about 1.0 action units RMS for `shield_mc` (no deviation penalty),
+and by 0.15–0.6 for the other variants.
 
 ## Results
 
