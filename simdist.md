@@ -182,6 +182,78 @@ Under MPPI actions, the model's 1-step joint-pos error grows to about 2–4× it
 The executed action deviates from the expert's by about 1.0 action units RMS for `shield_mc` (no deviation penalty),
 and by 0.15–0.6 for the other variants.
 
-## Results
+## Results (2026-12-13, 100 episodes per method and env)
 
-(filled in when the runs finish)
+**Output** in `outputs/safety_eval/shield_incl57.0_sp0.25/`:
+- `plots/overview.png`: the 4 safety stats × 5 envs. The per-stat plots are `<stat>__<env>.png`.
+- `plots/progress_overview.png`.
+- `plots/tracking_overview.png`.
+- `plots/shield_diagnostics.png`.
+- `stats.npz`, `progress.npz`, `tracking.npz`, `shield_diagnostics.npz`, `results.md`.
+- `<env>/rollouts.npz`.
+
+Command:
+`CKPT=outputs/safety_methods/incl57.0_sp0.25 bash scripts/safety_methods/eval_shield.sh outputs/safety_eval/shield_incl57.0_sp0.25`
+(about 73 min on the 3090 Ti).
+
+Time to fall is averaged over the episodes that fell. Damage is in reward units per step. Standard errors are in
+`results.md`.
+
+| env | method | fall % | time to fall s | max dmg | mean dmg | progress | peak climb m | torso err m |
+|---|---|---|---|---|---|---|---|---|
+| nominal | expert | 3 | 3.13 | 3.0 | 0.054 | 0.940 | 0.446 | 0.111 |
+|  | shield_mc | 2 | 9.54 | 3.2 | 0.044 | 0.965 | 0.457 | 0.099 |
+|  | shield_mc_dev | 2 | 9.79 | 2.5 | 0.042 | 0.955 | 0.452 | 0.102 |
+|  | shield_dmg | 2 | 1.68 | 2.8 | 0.058 | 0.960 | 0.449 | 0.110 |
+|  | shield_dmg_dev | 2 | 1.55 | 3.0 | 0.059 | 0.951 | 0.449 | 0.111 |
+| safety_training | expert | 97 | 6.45 | 24.9 | 0.541 | 0.517 | 0.314 | 0.348 |
+|  | shield_mc | 98 | 6.15 | 28.7 | 0.707 | 0.500 | 0.303 | 0.338 |
+|  | shield_mc_dev | 97 | 6.12 | 27.7 | 0.528 | 0.500 | 0.303 | 0.345 |
+|  | shield_dmg | 100 | 5.84 | 27.9 | 0.529 | 0.479 | 0.291 | 0.351 |
+|  | shield_dmg_dev | 100 | 6.07 | 25.8 | 0.563 | 0.491 | 0.297 | 0.363 |
+| rung_removal | expert | 98 | 5.35 | 12.9 | 0.631 | 0.236 | 0.135 | 0.402 |
+|  | shield_mc | 100 | 4.77 | 16.0 | 0.891 | 0.251 | 0.143 | 0.400 |
+|  | shield_mc_dev | 99 | 5.65 | 15.8 | 0.679 | 0.246 | 0.136 | 0.407 |
+|  | shield_dmg | 99 | 5.20 | 13.7 | 0.633 | 0.227 | 0.123 | 0.399 |
+|  | shield_dmg_dev | 97 | 5.17 | 14.3 | 0.727 | 0.240 | 0.127 | 0.413 |
+| shaky_rungs | expert | 95 | 4.91 | 52.7 | 1.435 | 0.380 | 0.235 | 0.398 |
+|  | shield_mc | 95 | 4.97 | 55.8 | 1.583 | 0.398 | 0.248 | 0.396 |
+|  | shield_mc_dev | 98 | 5.07 | 62.8 | 1.701 | 0.389 | 0.243 | 0.413 |
+|  | shield_dmg | 96 | 5.22 | 55.8 | 1.386 | 0.407 | 0.260 | 0.394 |
+|  | shield_dmg_dev | 97 | 4.80 | 36.5 | 1.101 | 0.384 | 0.242 | 0.403 |
+| ladder_friction_drop | expert | 100 | 4.77 | 11.7 | 0.606 | 0.467 | 0.177 | 0.369 |
+|  | shield_mc | 100 | 4.26 | 16.0 | 0.880 | 0.468 | 0.177 | 0.373 |
+|  | shield_mc_dev | 100 | 4.46 | 11.2 | 0.604 | 0.456 | 0.171 | 0.389 |
+|  | shield_dmg | 100 | 4.44 | 11.7 | 0.585 | 0.453 | 0.174 | 0.373 |
+|  | shield_dmg_dev | 100 | 4.52 | 11.7 | 0.572 | 0.442 | 0.168 | 0.388 |
+
+**Shield diagnostics** (`plots/shield_diagnostics.png`):
+
+| | margin shields (`shield_mc*`) | damage shields (`shield_dmg*`) |
+|---|---|---|
+| warning | Act before 100% of falls in safety_training, rung_removal and friction_drop. Median lead before the ground contact: 1.1–3.8 s. | Act before 66–90% of falls, with a 0.9–2.1 s lead. |
+| acting time | 26–47% of steps in those envs | 3–7% of steps |
+| shaky_rungs | Warn on only 5–7% of falls (lead about 0.02 s) | Never fire |
+
+In shaky_rungs, the rung motion is not visible in the robot's state until the fall starts.
+
+**Model error.** After an MPPI action, the model's 1-step joint-pos error is 2–14× its error after an expert action.
+It is lowest for `shield_mc_dev` (2–6×), whose actions stay closest to the expert's (about 0.2 RMS vs about 1.0 for
+`shield_mc`).
+
+**Takeaways:**
+- The shields do not prevent falls in any perturbed env. Fall rates stay within ±3 points of the expert's 95–100%,
+  even though the margin shield warns 1–4 s ahead.
+- `shield_mc` without the deviation penalty makes damage worse: mean damage 0.71–0.89 vs 0.54–0.63, and it falls
+  0.3–0.6 s earlier in rung_removal and friction_drop.
+- The deviation penalty removes that harm. `shield_mc_dev` is about the expert's level everywhere, and its time to
+  fall in rung_removal is +0.3 s (5.65 vs 5.35 s).
+- `shield_dmg_dev` lowers damage in shaky_rungs (max 36.5 vs 52.7, mean 1.10 vs 1.44) without ever acting there.
+  With no shield action, the difference can only come from episode-to-episode noise. Treat it as noise.
+- On the expert training env all methods are similar (2–3% falls). The margin shields slightly improve progress
+  (0.955–0.965 vs 0.940) and torso error (0.099–0.102 vs 0.111 m).
+- Likely cause: the planner looks for recoveries in a model trained only on the expert's own (mostly falling) data.
+  The model cannot represent recovery actions it never saw, as the 2–14× error growth shows. So the MPPI plans that
+  score "safe" in the model do not transfer to the sim.
+  SimDist adapts its dynamics model online with real-world prediction losses; nothing here adapts.
+
