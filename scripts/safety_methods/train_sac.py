@@ -55,6 +55,8 @@ def main(cfg):
     dataset_dir = abspath(cfg.dataset_dir)
     cfg = expert_task_cfg(cfg)
     add_damage_group(cfg.task)
+    if float(cfg.get("alive_weight", 0.0)) > 0:   # alive reward in the damage group: weight * step_dt every step
+        cfg.task.reward.damage["survival"] = {"weight": float(cfg.alive_weight)}
     add_margin_obs(cfg.task)
     if "ladder_geometry_randomization" in cfg.task.randomization:   # the ladder comes from the dataset state
         cfg.task.randomization.ladder_geometry_randomization.enabled = False
@@ -96,6 +98,7 @@ def main(cfg):
     algo = SafetySAC(sac_cfg, actor, to_groups, obs_dim, A, dev)
     replay = TransitionReplay(int(sac_cfg.buffer_size), obs_dim, A, dev)
     dmg_idx = list(base.reward_groups.keys()).index("damage")
+    alive_per_step = float(cfg.get("alive_weight", 0.0)) * (base.step_dt if base.mult_dt else 1.0)
     q_def = am.default_joint_pos[:, am.joint_ids]
     scale = am.action_scaling
 
@@ -187,10 +190,12 @@ def main(cfg):
             if ep_rows:
                 a = torch.cat(ep_rows).numpy()
                 ep_rows = []
-                fell, length, dmg, vv, contact = a.T
+                fell, length, ret, vv, contact = a.T
+                dmg = ret - alive_per_step * length   # the damage penalty alone (the alive reward taken out)
                 info.update({"episode/count": len(a), "episode/terminated_rate": float(fell.mean()),
                              "episode/ground_contact_rate": float(contact.mean()), "episode/len": float(length.mean()),
-                             "episode/damage_return": float(dmg.mean()), "episode/V0_mean": float(vv.mean())})
+                             "episode/damage_return": float(dmg.mean()), "episode/reward_return": float(ret.mean()),
+                             "episode/V0_mean": float(vv.mean())})
                 if 0 < fell.sum() < len(a):
                     info["episode/V0_failed"] = float(vv[fell > 0].mean())
                     info["episode/V0_survived"] = float(vv[fell == 0].mean())

@@ -16,6 +16,7 @@ run_name: v1
 seed: 0
 total_env_steps: 2_000_000_000
 max_hours: null
+alive_weight: 0.0          # M3: `survival` term (1 per step) in the damage group with this weight (x step_dt = per-step reward)
 max_episode_steps: 250     # 5 s from the reset state (one push of the env at 4 s); truncated, bootstrapped
 min_history: 9             # reset frames are >= this many steps into their recorded episode
 min_remaining: 40          # ... with this many reference-clip steps left
