@@ -29,6 +29,7 @@ Recorded per frame t of env n (frame t = state s_t before the action of step t; 
     reward           [G] every reward group of step t -> t+1 (meta reward_groups: the expert's tracking / loco / feet /
                      debug + damage), as the env computes it (x step_dt)
     switched         methods expert_*_m4: m4 is acting at frame t
+    robot_torso_pos, ref_torso_pos   torso_link of the robot / reference (env frame; the reference on every frame)
     + robot / reference / ladder poses for the viewer (scripts/safety_methods/viser_eval.py)
 Per episode: length (steps), fell (ground_contact_margin > 0 at some state s_1..s_length), fall_step (first such
 state), switch_step, event_step (the perturbation's trigger frame).
@@ -173,7 +174,8 @@ def main(cfg):
     slip_ladder = getattr(base, "ladder_slippery", None)
     T = int(cmd.dataset.lengths[0].item())
     keys_f = ["robot_root_pos", "robot_root_quat", "robot_joint_pos", "ref_root_pos", "ref_root_quat", "ref_joint_pos",
-              "ladder_pos", "ladder_quat", "margin", "v_sv", "v_lambda", "damage", "damage_terms", "reward"]
+              "ladder_pos", "ladder_quat", "margin", "v_sv", "v_lambda", "damage", "damage_terms", "reward",
+              "robot_torso_pos", "ref_torso_pos"]
     buf = {k: [] for k in keys_f + ["ladder_slippery", "switched", "valid"]}
     alive = torch.ones(N, dtype=torch.bool, device=dev)
     length = torch.zeros(N, dtype=torch.long, device=dev)
@@ -185,6 +187,7 @@ def main(cfg):
     terminated_end = torch.zeros(N, dtype=torch.bool, device=dev)
     term_keys = list(base.termination_funcs.keys())
     term_fired = torch.zeros(N, len(term_keys), dtype=torch.bool, device=dev)   # the terms that ended the episode
+    torso_k = list(cmd.tracking_keypoint_names).index("torso_link")
     t0 = time.time()
     with torch.inference_mode(), set_exploration_type(ExplorationType.MODE):
         td = env.reset()
@@ -220,7 +223,11 @@ def main(cfg):
                    "robot_joint_pos": robot.data.joint_pos, "ref_root_pos": ref.body_pos_w[:, root],
                    "ref_root_quat": ref.body_quat_w[:, root], "ref_joint_pos": ref.joint_pos[:, cmd.asset_joint_idx_motion],
                    "ladder_pos": lp - origins[:, None], "ladder_quat": lq, "margin": margin, "v_sv": vs, "v_lambda": vl,
-                   "ladder_slippery": slippery, "switched": switched.clone(), "valid": alive.clone()}
+                   "ladder_slippery": slippery, "switched": switched.clone(), "valid": alive.clone(),
+                   # torso_link (tracking keypoint) of the robot and of the reference, env frame; the reference is
+                   # recorded on every frame of the clip, also after the episode end (the task-progress path)
+                   "robot_torso_pos": cmd.robot_body_pos_w[:, torso_k] - origins,
+                   "ref_torso_pos": cmd.ref_body_pos_w[:, torso_k] - origins}
             td["action"] = action
             td = env.step(td)
             nxt = td["next"]

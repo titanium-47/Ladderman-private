@@ -23,6 +23,7 @@ FILE_PATH = os.path.dirname(os.path.abspath(__file__))
 REPO_ROOT = os.path.abspath(os.path.join(FILE_PATH, "..", ".."))
 sys.path.insert(0, REPO_ROOT)
 
+from scripts.safety_methods.summarize_eval import torso_progress  # noqa: E402
 from scripts.viser_teachers import (  # noqa: E402
     LADDER_COLOR, REF_GHOST_RGBA, SLIPPERY_LADDER_COLOR, URDF_PATH, joint_cfg,
 )
@@ -98,7 +99,8 @@ class Viewer:
                              mesh_color_override=REF_GHOST_RGBA)
         self.urdf_joint_names = list(self.robot.get_actuated_joint_names())
         self.ladder_handles, self.path_handle = [], None
-        self.g_plot_v = self.g_plot_d = None
+        self.g_plot_v = self.g_plot_d = self.g_plot_p = None
+        self.prog = self.torso_err = None
         gui = server.gui
         with gui.add_folder("Episode"):
             self.g_env = gui.add_dropdown("env", envs)
@@ -165,6 +167,12 @@ class Viewer:
             self.path_handle.remove()
         self.path_handle = sc.add_spline_catmull_rom("/path", a["robot_root_pos"][n, :self.L:5], color=(230, 60, 60),
                                                      thickness=0.008)
+        if "robot_torso_pos" in a:   # task progress along the reference torso path (summarize_eval.torso_progress)
+            self.prog = torso_progress(a["robot_torso_pos"][n], a["ref_torso_pos"][n], self.L) / (a["ref_torso_pos"].shape[1] - 1)
+            self.torso_err = np.linalg.norm(a["robot_torso_pos"][n, :self.L] - a["ref_torso_pos"][n, :self.L], axis=-1)
+            self.torso_err[0] = np.nan                                  # reset frame: stale keypoint buffers
+        else:
+            self.prog = self.torso_err = None
         self.g_t.max = max(1, self.L - 1)
         self.g_t.value = 0
         self.plots()
@@ -199,12 +207,22 @@ class Viewer:
             [up.Series(label=nm, stroke=c, width=1.5) for nm, c in zip(TERMS, ("#d62728", "#9467bd", "#1f77b4"))]
         kw_d = dict(data=tuple(data), series=tuple(series), scales=sc_d,
                     axes=(up.Axis(), up.Axis(label="damage per step (x dt)")), aspect=1.6)
+        if self.prog is not None:
+            data = [t, np.asarray(self.prog, np.float64), np.nan_to_num(self.torso_err.astype(np.float64), nan=0.0)]
+            series = [up.Series(label="t (s)"), up.Series(label="progress fraction", stroke="#2ca02c", width=2.5),
+                      up.Series(label="torso error (m)", stroke="#d62728", width=2)]
+            kw_p = dict(data=tuple(data), series=tuple(series),
+                        scales={"x": up.Scale(time=False), "y": up.Scale(range=(0.0, max(1.05, float(np.nanmax(self.torso_err)) * 1.05)))},
+                        axes=(up.Axis(), up.Axis(label="progress / torso error (m)")), aspect=1.6)
+        else:
+            kw_p = dict(data=(t, zero), series=(up.Series(label="t (s)"), up.Series(label="(no torso data)")), aspect=1.6)
         if self.g_plot_v is None:
             with self.server.gui.add_folder("Plots"):
                 self.g_plot_v = self.server.gui.add_uplot(title="margin and safety values", **kw_v)
                 self.g_plot_d = self.server.gui.add_uplot(title="damage penalty", **kw_d)
+                self.g_plot_p = self.server.gui.add_uplot(title="task progress (torso vs reference)", **kw_p)
         else:
-            for h, kw in ((self.g_plot_v, kw_v), (self.g_plot_d, kw_d)):
+            for h, kw in ((self.g_plot_v, kw_v), (self.g_plot_d, kw_d), (self.g_plot_p, kw_p)):
                 for k, v in kw.items():
                     setattr(h, k, v)
 
@@ -240,6 +258,9 @@ class Viewer:
                         h.color = SLIPPERY_LADDER_COLOR if slip else LADDER_COLOR
                 top = root + np.array([0.0, 0.0, 0.95])
                 sc.add_icosphere("/status/sphere", radius=0.06, color=col, position=top)
+                if "robot_torso_pos" in a:
+                    sc.add_icosphere("/torso/robot", radius=0.035, color=(230, 60, 60), position=a["robot_torso_pos"][n, t])
+                    sc.add_icosphere("/torso/ref", radius=0.035, color=(40, 200, 80), position=a["ref_torso_pos"][n, t])
                 sc.add_label("/status/text", f"{'M4' if on_m4 else self.m.split('_')[0].upper()}  l={margin:+.0f}  "
                              f"Vλ={a['v_lambda'][n, t]:+.2f}  V_MC={a['v_sv'][n, t]:+.2f}  dmg={a['damage'][n, t]:.2f}",
                              position=top + np.array([0.0, 0.0, 0.1]), anchor="bottom-center")
@@ -253,6 +274,9 @@ class Viewer:
                 f"ground_contact_margin **{margin:+.0f}**, V_lambda **{a['v_lambda'][n, t]:+.3f}**, "
                 f"V_MC **{a['v_sv'][n, t]:+.3f}**  \n"
                 f"damage **{a['damage'][n, t]:.3f}** ({dt_terms})  \n"
+                + (f"progress **{self.prog[t]:.2f}** of the clip (episode {self.prog[-1]:.2f}), torso error "
+                   f"**{np.nan_to_num(self.torso_err[t]):.3f} m** (red / green dots: robot / reference torso)  \n"
+                   if self.prog is not None else "")
                 + (f"tracking reward so far **{d.track[n, t]:.2f}** (episode total {d.track[n, self.L - 1]:.2f})  \n"
                    if d.track is not None else "") +
                 f"{d.event}: {when(ev)}; switch to M4: {when(sw)}; ground contact: {when(fs)}  \n"

@@ -12,7 +12,8 @@ set -euo pipefail
 REPO=$(cd "$(dirname "$0")/../.." && pwd)
 CKPT=$(realpath "${CKPT:?set CKPT to the dir with m1/ m2/ m4/ values/}")
 OUT=$(realpath -m "${1:-outputs/safety_eval/incl57.0_sp0.25}")
-# nominal = the expert's training env (its own tracking terminations, no perturbation), for the tracking reward
+# nominal = the expert's training env (no perturbation). Every env ends its episodes only at the clip end (timeout) or
+# 1 s after the first ground contact (SAFETY_TERM=false: the expert's own tracking terminations on nominal instead)
 ENVS=${ENVS:-"safety_training rung_removal shaky_rungs ladder_friction_drop nominal"}
 EPISODES=${EPISODES:-100}
 METHODS=${METHODS:-"[m1,m2,m4,expert_sv_m4,expert_lambda_m4,expert]"}
@@ -28,7 +29,7 @@ mkdir -p "$OUT"
 cd "$REPO"
 for env in $ENVS; do
   echo "== $env"
-  st=true; [ "$env" = nominal ] && st=false
+  st=true; [ "$env" = nominal ] && [ "${SAFETY_TERM:-true}" = false ] && st=false
   $PY scripts/safety_methods/eval_methods.py eval_env="$env" out_dir="$OUT/$env" expert_dir="$EXPERT" \
       episodes="$EPISODES" "methods=$METHODS" seed="$SEED" safety_termination=$st \
       m1_checkpoint="$M1" m2_checkpoint="$M2" m4_checkpoint="$M4" values_dir="$CKPT/values"

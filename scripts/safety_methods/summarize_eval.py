@@ -17,6 +17,8 @@ the ground contact, time after the perturbation): plots/value_trigger__<env>.png
 <root>/value_triggers.npz.
 Total tracking reward per episode on safety_training and nominal (the expert's training env): plots/tracking_return__<env>.png,
 tracking_overview.png, <root>/tracking.npz.
+Task progress on the same two envs (torso_link vs the reference torso: progress fraction, peak climb, mean position
+error): plots/{progress,peak_climb,torso_err}__<env>.png, progress_overview.png, <root>/progress.npz.
 """
 from __future__ import annotations
 
@@ -337,7 +339,7 @@ def plot_triggers(root, trig, envs):
     return paths
 
 TRACK_ENVS = {"safety_training": "safety training env (pushes; ends 1 s after ground contact)",
-              "nominal": "expert training env (no perturbation; the expert's tracking terminations)"}
+              "nominal": "expert training env (no perturbation; ends 1 s after ground contact)"}
 
 
 def tracking(root, envs, group="tracking"):
@@ -425,6 +427,128 @@ def plot_tracking(root, rows, methods, envs):
                                                for m in methods))
     return paths
 
+PROGRESS_ENVS = TRACK_ENVS
+PROGRESS_THRESH, PROGRESS_WINDOW = 0.15, 100
+PROGRESS_STATS = {
+    "progress": ("progress fraction", "furthest reference torso frame reached (within 0.15 m), / clip length"),
+    "peak_climb": ("peak torso climb (m)", "max torso height − its start height; dashed = reference"),
+    "torso_err": ("mean torso position error (m)", "‖torso − reference torso‖ (world), mean over the episode's steps"),
+}
+
+
+def torso_progress(rob, ref, L, thresh=PROGRESS_THRESH, window=PROGRESS_WINDOW):
+    """Progress index per frame [L]: the furthest frame k of the reference torso path that the robot torso has come
+    within `thresh` of, searched only up to `window` frames ahead of the current index (so it advances along the
+    path in order: standing at the bottom of the ladder cannot match the end of the clip, which comes back down).
+    Lag does not count against it: the index waits for the robot. rob [T, 3] (frames >= L ignored), ref [T, 3]."""
+    T = ref.shape[0]
+    k, out = 0, np.zeros(L, int)
+    for t in range(1, L):                      # frame 0 is the reset frame (stale keypoint buffers)
+        hi = min(T - 1, k + window)
+        ok = np.nonzero(np.linalg.norm(ref[k:hi + 1] - rob[t], axis=-1) < thresh)[0]
+        if len(ok):
+            k += int(ok[-1])
+        out[t] = k
+    return out
+
+
+def progress_metrics(root, envs):
+    """Task progress per episode from the torso_link of the robot and of the reference (eval_methods.py records both)."""
+    rows = {}
+    for e in envs:
+        d = np.load(os.path.join(root, e, "rollouts.npz"))
+        meta = json.loads(str(d["meta"]))
+        if "robot_torso_pos" not in d.files:
+            print(f"[progress] {e}: no torso positions recorded (old rollouts), skipped")
+            continue
+        rob, ref, L = d["robot_torso_pos"], d["ref_torso_pos"], d["length"]
+        T = ref.shape[1]
+        ep = {"progress": np.zeros(len(L)), "peak_climb": np.zeros(len(L)), "torso_err": np.zeros(len(L))}
+        for n in range(len(L)):
+            l = int(L[n])
+            ep["progress"][n] = torso_progress(rob[n], ref[n], l)[-1] / (T - 1)
+            ep["peak_climb"][n] = rob[n, 1:l, 2].max() - rob[n, 1, 2]
+            ep["torso_err"][n] = np.linalg.norm(rob[n, 1:l] - ref[n, 1:l], axis=-1).mean()
+        ref_peak = float(ref[0, 1:, 2].max() - ref[0, 1, 2])
+        for i, m in enumerate(meta["methods"]):
+            s = d["method_id"] == i
+            rows[(e, m)] = {k: mean_se(v[s]) for k, v in ep.items()} | {f"episode_{k}": v[s] for k, v in ep.items()}
+        rows[(e, "_meta")] = meta | {"ref_peak_climb": ref_peak}
+    return rows
+
+
+def plot_progress(root, rows, methods, envs):
+    import matplotlib
+    matplotlib.use("Agg")
+    import matplotlib.pyplot as plt
+    envs = [e for e in envs if (e, "_meta") in rows]
+    if not envs:
+        return []
+    pdir = os.path.join(root, "plots")
+    os.makedirs(pdir, exist_ok=True)
+
+    def bars(ax, e, key, labels=LABELS):
+        x = np.arange(len(methods))
+        mu = np.array([rows[(e, m)][key][0] for m in methods])
+        se = np.array([rows[(e, m)][key][1] for m in methods])
+        ax.bar(x, mu, width=0.72, color=[COLORS[m] for m in methods], edgecolor="white", linewidth=2, zorder=2)
+        ax.errorbar(x, mu, yerr=se, fmt="none", ecolor="#333", elinewidth=1, capsize=3, zorder=3)
+        top = float(np.max(mu + se))
+        if key == "peak_climb":
+            rp = rows[(e, "_meta")]["ref_peak_climb"]
+            ax.axhline(rp, color="#444", ls="--", lw=1, zorder=1)
+            ax.text(len(methods) - 0.5, rp, f"reference {rp:.2f} m", ha="right", va="bottom", fontsize=8, color="#222")
+            top = max(top, rp)
+        if key == "progress":
+            top = max(top, 1.0)
+        for i in range(len(methods)):
+            ax.text(i, mu[i] + se[i] + 0.02 * top, f"{mu[i]:.2f}", ha="center", va="bottom", fontsize=8, color="#222")
+        ax.set_xticks(x, [labels.get(m, m) for m in methods], fontsize=8)
+        ax.set_ylim(0, top * 1.2)
+        ax.set_ylabel(PROGRESS_STATS[key][0])
+        ax.grid(axis="y", color="#e6e6e6", zorder=0)
+        ax.spines[["top", "right"]].set_visible(False)
+
+    paths = []
+    n = len(rows[(envs[0], methods[0])]["episode_progress"])
+    for e in envs:
+        for key, (ylab, sub) in PROGRESS_STATS.items():
+            fig, ax = plt.subplots(figsize=(7.2, 4.0), dpi=150)
+            bars(ax, e, key)
+            ax.set_title(f"{TRACK_ENVS.get(e, e)}: {ylab}\n{sub} (n = {n} / method, ± s.e.)", fontsize=9)
+            fig.tight_layout()
+            p = os.path.join(pdir, f"{key}__{e}.png")
+            fig.savefig(p)
+            plt.close(fig)
+            paths.append(p)
+    fig, axs = plt.subplots(len(PROGRESS_STATS), len(envs), figsize=(6.4 * len(envs), 3.5 * len(PROGRESS_STATS)), dpi=110,
+                            squeeze=False)
+    for j, e in enumerate(envs):
+        for i, key in enumerate(PROGRESS_STATS):
+            bars(axs[i, j], e, key, SHORT)
+        axs[0, j].set_title(TRACK_ENVS.get(e, e), fontsize=10)
+    fig.tight_layout()
+    fig.savefig(os.path.join(pdir, "progress_overview.png"))
+    plt.close(fig)
+    out = {"envs": np.array(envs), "methods": np.array(methods), "progress_thresh_m": PROGRESS_THRESH,
+           "progress_window_frames": PROGRESS_WINDOW,
+           "ref_peak_climb": np.array([rows[(e, "_meta")]["ref_peak_climb"] for e in envs])}
+    for key in PROGRESS_STATS:
+        a = np.array([[rows[(e, m)][key] for m in methods] for e in envs], float)
+        out[key], out[key + "_se"] = a[..., 0], a[..., 1]
+        for e in envs:
+            for m in methods:
+                out[f"episode__{e}__{m}__{key}"] = rows[(e, m)][f"episode_{key}"]
+    out["readme"] = ("<stat>[env, method] (+ _se) for progress (fraction of the clip's reference torso path reached, "
+                     "summarize_eval.torso_progress), peak_climb (m, torso), torso_err (m, mean over the episode's steps); "
+                     "episode__<env>__<method>__<stat> per episode")
+    np.savez(os.path.join(root, "progress.npz"), **out)
+    for e in envs:
+        print(f"[progress] {e}: " + "; ".join(
+            f"{m} prog {rows[(e, m)]['progress'][0]:.2f} peak {rows[(e, m)]['peak_climb'][0]:.2f} err {rows[(e, m)]['torso_err'][0]:.3f}"
+            for m in methods) + f" (ref peak {rows[(e, '_meta')]['ref_peak_climb']:.2f})")
+    return paths
+
 
 def main():
     ap = argparse.ArgumentParser()
@@ -446,6 +570,7 @@ def main():
         trk = tracking(a.root, tenvs)
         methods = methods or list(trk[(tenvs[0], "_meta")]["methods"])
         plot_tracking(a.root, trk, methods, tenvs)
+        plot_progress(a.root, progress_metrics(a.root, tenvs), methods, tenvs)
 
 
 if __name__ == "__main__":
