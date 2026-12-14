@@ -203,11 +203,12 @@ def markdown(root, rows, methods, envs, raw):
                   "|---|---|---|---|---|---|---|---|---|---|"]
         for m in methods:
             r = rows[(e, m)]
-            sw = "-" if m not in ("expert_sv_m4", "expert_lambda_m4") else f"{r['switch_rate'][0]:.0f} ({r['switch_before_event_rate'][0]:.0f})"
+            # shield_*: "switched" = the shield acted at least once (first action time)
+            sw = "-" if not (m.startswith("expert_") or m.startswith("shield_")) else f"{r['switch_rate'][0]:.0f} ({r['switch_before_event_rate'][0]:.0f})"
             lines.append(f"| {m} | {f(r['fall_rate'], '{:.0f}')} | {f(r['time_to_fall'])} (n={r['n_fell']}) | "
                          f"{f(r['max_damage'])} | {f(r['mean_damage'], '{:.3f}')} | {f(r['max_damage_fell'])} | "
                          f"{f(r['mean_damage_fell'], '{:.3f}')} | {r['fell_before_event_rate'][0]:.0f} | {sw} | "
-                         f"{f(r['switch_time']) if m.startswith('expert_') else '-'} |")
+                         f"{f(r['switch_time']) if (m.startswith('expert_') or m.startswith('shield_')) else '-'} |")
         lines.append("")
     p = os.path.join(root, "results.md")
     with open(p, "w") as fh:
@@ -558,6 +559,91 @@ def plot_progress(root, rows, methods, envs):
     return paths
 
 
+SHIELD_STATS = {
+    "acting_frac": ("shield acting (% of steps)", "steps where the MPPI action replaced the expert's"),
+    "fired_before_fall": ("falls warned (%)", "falls with a shield action before the ground contact"),
+    "lead_s": ("lead time (s)", "first shield action → ground contact, falls warned (median ± s.e. of mean)"),
+    "pred_err_ratio": ("model error ratio", "1-step joint-pos error after an MPPI action / after an expert action"),
+    "action_dev": ("action deviation (RMS)", "|MPPI action − expert action|, action units, acting steps"),
+}
+
+
+def shield_diagnostics(root, envs):
+    """Per env and shield_* method: how often / how early the shield acts, and how far its actions take the model
+    out of distribution (eval_methods.py records shield_pred_err and action_dev)."""
+    import matplotlib
+    matplotlib.use("Agg")
+    import matplotlib.pyplot as plt
+    rows, methods = {}, None
+    for e in envs:
+        d = np.load(os.path.join(root, e, "rollouts.npz"), allow_pickle=True)
+        if "shield_pred_err" not in d.files:
+            continue
+        dt, mid = float(d["dt"]), d["method_id"]
+        ms = [m for m in d["methods"] if str(m).startswith("shield_")]
+        methods = methods or ms
+        for m in ms:
+            s = mid == list(d["methods"]).index(m)
+            sw, v, fs = d["switched"][s].astype(bool), d["valid"][s].astype(bool), d["fall_step"][s]
+            leads, warned = [], 0
+            for n in np.nonzero(fs >= 0)[0]:
+                a = np.nonzero(sw[n, :fs[n]])[0]
+                if len(a):
+                    warned += 1
+                    leads.append((fs[n] - a[0]) * dt)
+            pe = d["shield_pred_err"][s][..., 0]
+            prev = np.zeros_like(sw)
+            prev[:, 1:] = sw[:, :-1]
+            e_act = np.nanmean(pe[prev & v]) if (prev & v).any() else np.nan
+            e_exp = np.nanmean(pe[~prev & v])
+            rows[(e, m)] = {"acting_frac": 100 * (sw & v).sum() / max(v.sum(), 1),
+                            "fired_before_fall": 100 * warned / max((fs >= 0).sum(), 1),
+                            "lead_s": float(np.median(leads)) if leads else np.nan,
+                            "lead_se": float(np.std(leads) / np.sqrt(len(leads))) if len(leads) > 1 else np.nan,
+                            "pred_err_acting": e_act, "pred_err_expert": e_exp, "pred_err_ratio": e_act / e_exp,
+                            "action_dev": np.nanmean(d["action_dev"][s][sw & v]) if (sw & v).any() else np.nan}
+    if not rows:
+        return None
+    envs = [e for e in envs if (e, methods[0]) in rows]
+    out = {"envs": np.array(envs), "methods": np.array(methods)}
+    for k in ("acting_frac", "fired_before_fall", "lead_s", "lead_se", "pred_err_acting", "pred_err_expert",
+              "pred_err_ratio", "action_dev"):
+        out[k] = np.array([[rows[(e, m)][k] for m in methods] for e in envs], np.float64)
+    out["readme"] = ("<stat>[env, method] for the shield_* methods: " +
+                     "; ".join(f"{k}: {v[1]}" for k, v in SHIELD_STATS.items()))
+    np.savez(os.path.join(root, "shield_diagnostics.npz"), **out)
+    fig, axs = plt.subplots(len(SHIELD_STATS), len(envs), figsize=(3.3 * len(envs), 2.6 * len(SHIELD_STATS)),
+                            squeeze=False, constrained_layout=True)
+    x = np.arange(len(methods))
+    for j, e in enumerate(envs):
+        for i, (k, (ylab, _)) in enumerate(SHIELD_STATS.items()):
+            ax = axs[i, j]
+            h = out[k][j]
+            ax.bar(x, np.nan_to_num(h), width=0.72, color=[COLORS[m] for m in methods], edgecolor="white",
+                   linewidth=2, zorder=2)
+            if k == "lead_s":
+                ok = ~np.isnan(out["lead_se"][j])
+                ax.errorbar(x[ok], h[ok], yerr=out["lead_se"][j][ok], fmt="none", ecolor="#333", capsize=3, zorder=3)
+            if k == "pred_err_ratio":
+                ax.axhline(1.0, color="#9a9a9a", lw=1, ls="--", zorder=1)
+            ax.set_xticks(x, [SHORT[m] for m in methods], fontsize=8)
+            ax.grid(axis="y", color="#e6e6e6", zorder=0)
+            ax.spines[["top", "right"]].set_visible(False)
+            if j == 0:
+                ax.set_ylabel(ylab, fontsize=9)
+            if i == 0:
+                ax.set_title(ENV_TITLES.get(e, e), fontsize=11)
+    fig.suptitle("model-based shield diagnostics (100 episodes / method)", fontsize=12)
+    path = os.path.join(root, "plots", "shield_diagnostics.png")
+    fig.savefig(path, dpi=130)
+    plt.close(fig)
+    for e in envs:
+        print(f"[shield] {e}: " + ", ".join(
+            f"{m} acting {rows[(e, m)]['acting_frac']:.1f}% warned {rows[(e, m)]['fired_before_fall']:.0f}% "
+            f"lead {rows[(e, m)]['lead_s']:.2f}s err x{rows[(e, m)]['pred_err_ratio']:.1f}" for m in methods))
+    return path
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("root")
@@ -581,6 +667,8 @@ def main():
         methods = methods or list(trk[(tenvs[0], "_meta")]["methods"])
         plot_tracking(a.root, trk, methods, tenvs)
         plot_progress(a.root, progress_metrics(a.root, tenvs), methods, tenvs)
+    if methods and any(str(m).startswith("shield_") for m in methods):
+        shield_diagnostics(a.root, list(dict.fromkeys((envs or []) + tenvs)))
 
 
 if __name__ == "__main__":
