@@ -386,3 +386,44 @@ heads). Persisted to `outputs/safety_methods/incl57.0_sp0.25/m4_simdist/v1/`.
 - **Deployment**, `expert,expert_sv_m4,expert_sv_mppi_m4` with 6 episodes on safety_training and the smoke models:
   - The alarm switched all 6 planner episodes, and the planner acted on average 131 steps per episode.
   - The smoke models are untrained (300 steps on 38k frames), so the planner's fall rate there (6/6) says nothing.
+
+## Full run (Hyak, 2026-12-13/14)
+
+**Dataset** (`sm-m4data`, gpu-l40, 1 h 37 min): `scrubbed/.../safety_methods/dataset_m4/incl57.0_sp0.25/`, 45 GB.
+- 10 shards × 2,500 steps × 4096 envs = 102.4M transitions, 532,541 episodes.
+- Noisy frames 8.9%. About 10% of episodes end in a termination (52k); 2.5% of frames are on the ground.
+- Reset check: max |err| 1.1e-5 m.
+
+**Dynamics** (`sm-m4models`, gpu-l40, 2 h 30 min total):
+- Outputs: `outputs/safety_methods/incl57.0_sp0.25/m4_simdist/v1/{dyn_k0,dyn_k25}/` (persist + local copy).
+- Errors at 25 steps open loop are (state err / state std)², with root position (m) and joint position RMSE (rad) in
+  brackets.
+
+| run | 1-step norm. MSE | all windows | hand-off (ep_t < 5) | clean | noisy |
+|---|---|---|---|---|---|
+| `dyn_k0` (1-step loss, 29.5 min) | 0.209 | 0.194 (3.6 cm, 0.099) | 0.804 (7.6 cm, 0.164) | 0.191 | 0.211 |
+| **`dyn_k25`** (25-step loss, 82.7 min) | 0.223 | **0.134 (1.5 cm, 0.047)** | **0.561 (2.9 cm, 0.085)** | 0.131 | 0.155 |
+
+- The 25-step loss halves the open-loop drift for a small 1-step cost. It is the deployment model (`best_dynamics.txt`).
+- The old expert-only `dynamics/v2` drifted 4.2 cm at 25 steps on expert data.
+- **Hand-off windows are about 4× harder.** These are windows whose history still holds expert frames, i.e. the first
+  steps after the switch. They make up only about 2% of the training windows. Weighting them up is a cheap next step
+  if MPPI struggles right after the alarm.
+
+**Heads** (`m4_simdist/v1/heads.pt`, on `dyn_k25`, 29.4 min):
+
+`v_mc`:
+- 48.1M labelled frames, 8.6% unsafe.
+- Val: invariant accuracy 0.973, unsafe recall 0.951, safe recall 0.975, R² 0.73.
+- It warns before 96.8% of 2,996 val falls, with a median lead of 0.52 s.
+- That lead is short because M4's own falls happen fast. Within a clean segment V only predicts M4's outcome until
+  the next push or noise burst.
+
+`bc`:
+- Val RMSE 0.197 action units (y std 2.04), mean R² 0.962, min R² 0.90.
+- First action vs the recorded clean action: RMSE 0.21.
+- **Compounding:** rolled through the model for 25 steps, the BC trajectory ends 0.31 rad joint RMSE / 4.9 cm from the
+  recorded M4 trajectory. Open loop with the recorded actions it ends 0.049 rad / 1.2 cm. So most of the warm-start
+  drift comes from BC, not the dynamics. MPPI's sampling around the BC chunk has to absorb this.
+
+FK margin = recorded margin on 100% of 100k val frames.
