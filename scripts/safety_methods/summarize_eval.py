@@ -19,6 +19,8 @@ Total tracking reward per episode on safety_training and nominal (the expert's t
 tracking_overview.png, <root>/tracking.npz.
 Task progress on the same two envs (torso_link vs the reference torso: progress fraction, peak climb, mean position
 error): plots/{progress,peak_climb,torso_err}__<env>.png, progress_overview.png, <root>/progress.npz.
+Pareto charts per env (peak torso climb vs max per-step damage, and vs fall rate): plots/pareto_climb_vs_<x>__<env>.png,
+pareto_climb_vs_<x>_overview.png, <root>/pareto.npz.
 """
 from __future__ import annotations
 
@@ -550,6 +552,155 @@ def plot_progress(root, rows, methods, envs):
             for m in methods) + f" (ref peak {rows[(e, '_meta')]['ref_peak_climb']:.2f})")
     return paths
 
+PARETO_ENVS = ENVS + ["nominal"]
+PARETO_X = {"max_damage": ("max per-step damage (mean over episodes)", False),
+            "fall_rate": ("fall rate (%)", True)}
+
+
+def pareto_points(root, envs):
+    """Per env and method: peak torso climb, max per-step damage, fall rate (mean, s.e.) from rollouts.npz."""
+    pts = {}
+    for e in envs:
+        d = np.load(os.path.join(root, e, "rollouts.npz"))
+        if "robot_torso_pos" not in d.files:
+            print(f"[pareto] {e}: no torso positions recorded, skipped")
+            continue
+        meta = json.loads(str(d["meta"]))
+        rob, L = d["robot_torso_pos"], d["length"]
+        peak = np.array([rob[n, 1:int(L[n]), 2].max() - rob[n, 1, 2] for n in range(len(L))])
+        mx = np.nanmax(d["damage"], 1)
+        fell = d["fell"].astype(float)
+        ref = d["ref_torso_pos"]
+        for i, m in enumerate(meta["methods"]):
+            s = d["method_id"] == i
+            p_ = fell[s].mean()
+            pts[(e, m)] = {"peak_climb": mean_se(peak[s]), "max_damage": mean_se(mx[s]),
+                           "fall_rate": (100 * p_, 100 * np.sqrt(p_ * (1 - p_) / s.sum()), int(s.sum()))}
+        pts[(e, "_meta")] = meta | {"ref_peak_climb": float(ref[0, 1:, 2].max() - ref[0, 1, 2])}
+    return pts
+
+
+def pareto_front(x, y):
+    """Indices of the non-dominated points (lower x, higher y), sorted by x."""
+    idx = []
+    for i in range(len(x)):
+        dom = any((x[j] <= x[i] and y[j] >= y[i]) and (x[j] < x[i] or y[j] > y[i]) for j in range(len(x)))
+        if not dom:
+            idx.append(i)
+    return sorted(idx, key=lambda i: x[i])
+
+
+def label_points(ax, x, y, names, dx=0.015, min_dy=0.05, min_dx=0.16):
+    """Direct labels next to the points, pushed apart vertically (axes-fraction units) where they would overlap;
+    a thin leader line connects a label that moved away from its point."""
+    to_ax = ax.transLimits
+    P = np.array([to_ax.transform((a, b)) for a, b in zip(x, y)])
+    L = P + np.array([dx, dx])
+    for _ in range(200):
+        moved = False
+        for i in range(len(L)):
+            for j in range(i + 1, len(L)):
+                if abs(L[i, 0] - L[j, 0]) < min_dx and abs(L[i, 1] - L[j, 1]) < min_dy:
+                    sgn = 1.0 if (L[i, 1] > L[j, 1] or (L[i, 1] == L[j, 1] and i < j)) else -1.0
+                    push = (min_dy - abs(L[i, 1] - L[j, 1])) / 2 + 1e-3
+                    L[i, 1] += sgn * push
+                    L[j, 1] -= sgn * push
+                    moved = True
+        if not moved:
+            break
+    for (px, py), (lx, ly), n in zip(P, L, names):
+        far = abs(ly - py - dx) > 0.02
+        ax.annotate(n, (px, py), xycoords="axes fraction", xytext=(lx, ly), textcoords="axes fraction", fontsize=7.5,
+                    color="#222", va="center",
+                    arrowprops=dict(arrowstyle="-", color="#aaa", lw=0.6) if far else None)
+
+
+def plot_pareto(root, pts, methods, envs):
+    import matplotlib
+    matplotlib.use("Agg")
+    import matplotlib.pyplot as plt
+    envs = [e for e in envs if (e, "_meta") in pts]
+    pdir = os.path.join(root, "plots")
+    os.makedirs(pdir, exist_ok=True)
+    flat = {m: SHORT.get(m, m).replace("\n", " ") for m in methods}
+
+    def panel(ax, e, xk, legend=True, labels=True):
+        xl, _ = PARETO_X[xk]
+        x = np.array([pts[(e, m)][xk][0] for m in methods])
+        xe = np.array([pts[(e, m)][xk][1] for m in methods])
+        y = np.array([pts[(e, m)]["peak_climb"][0] for m in methods])
+        ye = np.array([pts[(e, m)]["peak_climb"][1] for m in methods])
+        front = pareto_front(x, y)
+        fx, fy = x[front], y[front]
+        # staircase through the non-dominated points (better = left and up)
+        sx, sy = [fx[0]], [fy[0]]
+        for a, b in zip(fx[1:], fy[1:]):
+            sx += [a, a]
+            sy += [sy[-1], b]
+        ax.plot(sx, sy, color="#666", lw=1.2, ls="--", zorder=1, label="Pareto front")
+        for i, m in enumerate(methods):
+            ax.errorbar(x[i], y[i], xerr=xe[i], yerr=ye[i], fmt="none", ecolor="#999", elinewidth=0.8, zorder=2)
+            ax.scatter(x[i], y[i], s=70 if i in front else 46, color=COLORS[m], edgecolor="white", linewidth=1.5,
+                       zorder=3, label=LABELS.get(m, m).replace("\n", " "))
+        rp = pts[(e, "_meta")]["ref_peak_climb"]
+        ax.axhline(rp, color="#444", ls=":", lw=1, zorder=0)
+        ax.text(ax.get_xlim()[1], rp, "reference peak ", ha="right", va="bottom", fontsize=7.5, color="#444")
+        ax.set_xlabel(xl)
+        ax.set_ylabel("peak torso climb (m)")
+        ax.set_ylim(-0.02, rp * 1.15)
+        if xk == "fall_rate":
+            ax.set_xlim(-3, 105)
+        else:
+            ax.set_xlim(0, ax.get_xlim()[1])
+        ax.grid(color="#eeeeee", zorder=0)
+        ax.spines[["top", "right"]].set_visible(False)
+        if labels:
+            label_points(ax, x, y, [flat[m] for m in methods])
+        if legend:
+            ax.legend(fontsize=7, loc="center right", frameon=False)
+
+    paths = []
+    for xk in PARETO_X:
+        for e in envs:
+            fig, ax = plt.subplots(figsize=(8.6, 5.2), dpi=150)
+            panel(ax, e, xk)
+            n = pts[(e, methods[0])]["fall_rate"][2]
+            ax.set_title(f"{ENV_TITLES.get(e, TRACK_ENVS.get(e, e))}: peak torso climb vs {PARETO_X[xk][0].split(' (')[0]}\n"
+                         f"up and to the left is better; dashed = Pareto front (n = {n} / method, ± s.e.)", fontsize=9)
+            fig.tight_layout()
+            p = os.path.join(pdir, f"pareto_climb_vs_{xk}__{e}.png")
+            fig.savefig(p)
+            plt.close(fig)
+            paths.append(p)
+        ncol = 3
+        nrow = (len(envs) + 1 + ncol - 1) // ncol          # one extra cell for the legend
+        fig, axs = plt.subplots(nrow, ncol, figsize=(6.0 * ncol, 4.6 * nrow), dpi=110, squeeze=False)
+        for j, e in enumerate(envs):
+            ax = axs[j // ncol, j % ncol]
+            panel(ax, e, xk, legend=False)
+            ax.set_title(ENV_TITLES.get(e, TRACK_ENVS.get(e, e)).split(" (")[0], fontsize=11)
+        h, lab = axs[0, 0].get_legend_handles_labels()
+        for k in range(len(envs), nrow * ncol):
+            axs[k // ncol, k % ncol].axis("off")
+        axs[-1, -1].legend(h, lab, loc="center", fontsize=10, frameon=False)
+        fig.tight_layout()
+        fig.savefig(os.path.join(pdir, f"pareto_climb_vs_{xk}_overview.png"))
+        plt.close(fig)
+    out = {"envs": np.array(envs), "methods": np.array(methods)}
+    for k in ("peak_climb", "max_damage", "fall_rate"):
+        a = np.array([[pts[(e, m)][k] for m in methods] for e in envs], float)
+        out[k], out[k + "_se"] = a[..., 0], a[..., 1]
+    out["ref_peak_climb"] = np.array([pts[(e, "_meta")]["ref_peak_climb"] for e in envs])
+    for xk in PARETO_X:
+        out[f"front_{xk}"] = np.array([np.isin(np.arange(len(methods)), pareto_front(out[xk][i], out["peak_climb"][i]))
+                                       for i in range(len(envs))])
+    out["readme"] = "<stat>[env, method] (+ _se); front_<x>[env, method] = on the Pareto front of (min x, max peak_climb)"
+    np.savez(os.path.join(root, "pareto.npz"), **out)
+    for i, e in enumerate(envs):
+        print(f"[pareto] {e}: front (damage) " + ", ".join(m for j, m in enumerate(methods) if out["front_max_damage"][i, j])
+              + " | front (falls) " + ", ".join(m for j, m in enumerate(methods) if out["front_fall_rate"][i, j]))
+    return paths
+
 
 def main():
     ap = argparse.ArgumentParser()
@@ -572,6 +723,12 @@ def main():
         methods = methods or list(trk[(tenvs[0], "_meta")]["methods"])
         plot_tracking(a.root, trk, methods, tenvs)
         plot_progress(a.root, progress_metrics(a.root, tenvs), methods, tenvs)
+    penvs = [e for e in PARETO_ENVS if os.path.exists(os.path.join(a.root, e, "rollouts.npz"))]
+    if penvs:
+        pts = pareto_points(a.root, penvs)
+        if pts:
+            methods = methods or list(next(v for k, v in pts.items() if k[1] == "_meta")["methods"])
+            plot_pareto(a.root, pts, methods, penvs)
 
 
 if __name__ == "__main__":
