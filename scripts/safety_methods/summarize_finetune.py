@@ -62,7 +62,8 @@ def collect(root, envs):
         res = {"rows": {}, "ls": [], "k": [0], "train": {}}
         if os.path.exists(os.path.join(de, "eval_ep0", "rollouts.npz")):
             res["rows"][(None, 0)] = eval_row(de, "eval_ep0")
-        for dl in sorted(glob.glob(os.path.join(de, "ls*")), key=lambda p: -int(re.sub(r"\D", "", os.path.basename(p)))):
+        lsd = [p for p in glob.glob(os.path.join(de, "ls*")) if re.fullmatch(r"ls\d+", os.path.basename(p))]
+        for dl in sorted(lsd, key=lambda p: -int(os.path.basename(p)[2:])):
             ls = int(os.path.basename(dl)[2:])
             res["ls"].append(ls)
             for dk in glob.glob(os.path.join(dl, "eval_ep*")):
@@ -142,7 +143,7 @@ def plot(root, data):
         axs[0, j].set_title(ENV_TITLES.get(e, e), fontsize=10)
     fig.suptitle("expert → M4 at the MC alarm, M4 finetuned online on the same env (eval: 100 episodes, ± s.e.)",
                  fontsize=11)
-    fig.tight_layout()
+    fig.tight_layout(rect=(0, 0, 1, 0.975))
     fig.savefig(os.path.join(pdir, "ft_overview.png"))
     plt.close(fig)
 

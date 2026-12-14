@@ -11,7 +11,7 @@
 # then scripts/safety_methods/summarize_finetune.py --wandb <out_root>: plots/, finetune_stats.npz, results.md, and the
 # eval numbers posted to each finetune's wandb run.
 # Env vars: ENVS, LS ("1000 250"), EVAL_AT ("50 100 200"), EPISODES (rollouts, 200), EVAL_EPISODES (100),
-# PARALLEL (finetune runs at once, 6), GPU (0: Isaac does not fit on the 3080), EXPERT, PY, EXTRA (hydra overrides).
+# PARALLEL (finetune runs at once, 5), GPU (0: Isaac does not fit on the 3080), EXPERT, PY, EXTRA (hydra overrides).
 set -euo pipefail
 REPO=$(cd "$(dirname "$0")/../.." && pwd)
 CKPT=$(realpath "${CKPT:?set CKPT to the dir with m4/ values/}")
@@ -21,7 +21,7 @@ LS=${LS:-"1000 250"}
 EVAL_AT=${EVAL_AT:-"50 100 200"}
 EPISODES=${EPISODES:-200}
 EVAL_EPISODES=${EVAL_EPISODES:-100}
-PARALLEL=${PARALLEL:-6}
+PARALLEL=${PARALLEL:-5}   # ~3.6 GB per Isaac process: 5 finetunes + 1 eval fit in the 3090 Ti's 24 GB
 GPU=${GPU:-0}
 EXPERT=$(realpath "${EXPERT:-outputs/teachers/paper12/incl57.0_sp0.25}")
 PY=${PY:-python}
@@ -34,7 +34,7 @@ evaluate() {  # <env> <checkpoint> <out_dir>
   [ -f "$3/rollouts.npz" ] && return 0
   $PY scripts/safety_methods/eval_methods.py eval_env="$1" out_dir="$3" expert_dir="$EXPERT" episodes="$EVAL_EPISODES" \
       "methods=[expert_sv_m4]" seed=0 safety_termination=true m1_checkpoint=null m2_checkpoint=null \
-      m4_checkpoint="$2" values_dir="$CKPT/values" > "$3.log" 2>&1
+      m4_checkpoint="$2" values_dir="$CKPT/values" > "$3.log" 2>&1 || true
   grep -E "^\[eval\] $1 " "$3.log" || { echo "eval $3 failed"; tail -5 "$3.log"; return 1; }
 }
 
@@ -52,14 +52,14 @@ finetune_and_eval() {  # <env> <ls>
 }
 
 pids=()
+fail=0
 for env in $ENVS; do
   for ls in $LS; do
     while [ "$(jobs -rp | wc -l)" -ge "$PARALLEL" ]; do wait -n || true; done
     finetune_and_eval "$env" "$ls" & pids+=($!)
   done
 done
-for env in $ENVS; do mkdir -p "$OUT/$env"; evaluate "$env" "$M4" "$OUT/$env/eval_ep0"; done   # baselines
-fail=0
+for env in $ENVS; do mkdir -p "$OUT/$env"; evaluate "$env" "$M4" "$OUT/$env/eval_ep0" || fail=1; done   # baselines
 for p in "${pids[@]}"; do wait "$p" || fail=1; done
 $PY scripts/safety_methods/summarize_finetune.py --wandb "$OUT"
 exit $fail
