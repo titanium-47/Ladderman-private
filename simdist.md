@@ -472,9 +472,13 @@ The same as the Q-learning run except where noted:
     includes the expert frames before the switch.
   - The loss is the same 25-step open-loop loss as the pretraining, with push steps and rollout ends masked out.
   - utd 0.25, i.e. 0.25 gradient steps per new planner transition.
-- **Batching (the one deviation, for wall-clock time):** 10 robots run one rollout each per batch, and the updates run
-  after every batch of 10 rollouts. The Q-learning run updated after every rollout. One MPPI rollout takes about 70 s
-  of sim, so 200 one-robot rollouts would take 4–5 h.
+- **Batching = SimDist's M rollouts per iteration.** SimDist's Algorithm 1 collects M real-world rollouts with a
+  fixed model, then updates the dynamics model, and repeats.
+  - For manipulation the paper updates after every 20 episodes; for the quadruped it doesn't give M.
+  - Here M = 10, run as 10 parallel robots. With the model fixed during collection, that gives the same data as 10
+    sequential rollouts.
+  - The difference from the Q-learning run, which updated after every rollout, is 20 update rounds instead of 200.
+  - The total gradient steps per transition are the same (utd 0.25).
 - **Checkpoints** at 50, 100 and 200 rollouts (`ft_ep<k>.pt`, the dynamics.pt format).
 - **Evals:** 100 episodes of `expert_sv_mppi_m4`, seed 0, on the same env, for the pretrained model (ep0) and for
   each checkpoint. Each eval starts as soon as its checkpoint exists (`finetune_dyn_online.sh`).
