@@ -427,6 +427,8 @@ class MPPIPlanner(MPPIShield):
         super().__init__(dyn, heads, fk, num_envs, device, cfg, seed)
         self.bc = BCPolicy(heads, dyn)
         self.a_hist = torch.zeros(num_envs, dyn.H, dyn.A, device=device)   # a_{t-H} .. a_{t-1}
+        self.record = False      # True: plan() keeps the predicted trajectories in self.last (viser demos)
+        self.last = None
 
     def push_action(self, a: torch.Tensor):
         super().push_action(a)
@@ -446,6 +448,10 @@ class MPPIPlanner(MPPIShield):
         bc_sc = torch.full((N,), float("nan"), device=self.dev)
         idx = mask.nonzero().squeeze(-1)
         self.active[~mask] = False
+        if self.record:
+            nan = lambda *sh: torch.full((N, *sh), float("nan"), device=self.dev)  # noqa: E731
+            self.last = {"plan_pred": nan(self.K, self.dyn.S), "bc_pred": nan(self.K, self.dyn.S),
+                         "plan_score": nan(), "plan_lmax": nan(), "plan_v": nan(), "bc_lmax": nan(), "bc_v": nan()}
         for c0 in range(0, len(idx), int(self.c["chunk_envs"])):
             ids = idx[c0:c0 + int(self.c["chunk_envs"])]
             ctx_n = self.dyn.norm_ctx(ctx[ids])
@@ -458,4 +464,10 @@ class MPPIPlanner(MPPIShield):
             bc_a[ids] = nominal[:, 0]
             out_a[ids] = self._mppi(ids, ctx_n, nominal, kind, lam_i)
             self.active[ids] = True
+            if self.record:     # the final MPPI mean and the bc chunk rolled through the model: s^_{t+1..t+K}
+                _, pm = self.evaluate(ids, ctx_n, self.mean[ids], kind, torch.zeros_like(lam_i), nominal)
+                L = self.last
+                L["plan_pred"][ids], L["bc_pred"][ids] = pm["pred"], parts["pred"]
+                L["plan_score"][ids], L["plan_lmax"][ids], L["plan_v"][ids] = pm["score_mc"], pm["l_max"], pm["v_mc"]
+                L["bc_lmax"][ids], L["bc_v"][ids] = parts["l_max"], parts["v_mc"]
         return out_a, bc_a, bc_sc

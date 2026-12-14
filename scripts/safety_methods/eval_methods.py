@@ -253,8 +253,16 @@ def main(cfg):
               "robot_torso_pos", "ref_torso_pos"]
     if shield is not None or planner is not None:
         keys_f += ["shield_nominal", "shield_pred_err", "action_dev"]
+    # record_plan: the planner's predicted trajectories per step (viser_eval.py draws them): root pos / quat + joint pos
+    # of s^_{t+1..t+K} for the final MPPI mean (plan_pose) and the bc chunk (bc_pose), f16, plus their scores
+    rec_plan = planner is not None and bool(cfg.get("record_plan", False))
+    PLAN_KEYS = ["plan_pose", "bc_pose", "plan_score", "plan_lmax", "plan_v", "bc_lmax", "bc_v"]
+    if rec_plan:
+        planner.record = True
+        pose_cols = torch.cat([torch.arange(p_dyn.sl[k].start, p_dyn.sl[k].stop) for k in ("root_pos", "root_quat",
+                                                                                           "joint_pos")]).to(dev)
     p_pred_next = None
-    buf = {k: [] for k in keys_f + ["ladder_slippery", "switched", "valid"]}
+    buf = {k: [] for k in keys_f + ["ladder_slippery", "switched", "valid"] + (PLAN_KEYS if rec_plan else [])}
     alive = torch.ones(N, dtype=torch.bool, device=dev)
     length = torch.zeros(N, dtype=torch.long, device=dev)
     fall_step = torch.full((N,), -1, dtype=torch.long, device=dev)
@@ -319,6 +327,11 @@ def main(cfg):
                                                 e[:, p_dyn.sl["root_pos"]].norm(dim=-1)], -1)
                 pmask = to_mppi & switched & alive & planner.ready()
                 a_pl, a_bc, bc_sc = planner.plan(ctx_use, pmask)
+                if rec_plan:
+                    pl = planner.last
+                    plan_rec = {"plan_pose": pl["plan_pred"][..., pose_cols].half(),
+                                "bc_pose": pl["bc_pred"][..., pose_cols].half(),
+                                **{k: pl[k] for k in PLAN_KEYS[2:]}}
                 action = torch.where(pmask[:, None], a_pl, action)
                 shield_nominal = torch.where(to_mppi, bc_sc, shield_nominal)
                 acting = acting | pmask
@@ -380,6 +393,8 @@ def main(cfg):
                 rec["shield_nominal"] = shield_nominal
                 rec["shield_pred_err"] = pred_err
                 rec["action_dev"] = action_dev
+            if rec_plan:
+                rec.update(plan_rec)
             td["action"] = action
             td = env.step(td)
             nxt = td["next"]
@@ -419,6 +434,9 @@ def main(cfg):
     arr["reward"] = np.where(valid[..., None], arr["reward"], np.nan).astype(np.float32)
     for k in keys_f:
         arr[k] = arr[k].astype(np.float32)
+    if rec_plan:
+        for k in PLAN_KEYS[2:]:
+            arr[k] = arr[k].astype(np.float32)
     ev = {}
     if event is not None:
         ev = {f"event_{k}": (v.float() if v.dtype != torch.long else v).cpu().numpy()
@@ -452,6 +470,10 @@ def main(cfg):
                            "shield_nominal": "expert_sv_mppi_m4: score_mc of the bc chunk",
                            "shield_pred_err": "expert_sv_mppi_m4: 1-step error of the M4 dynamics model on the executed action",
                            "action_dev": "expert_sv_mppi_m4: RMS (executed action - bc action), action units",
+                           "plan_pose": "record_plan: [N, T, K, root_pos 3 + root_quat 4 + joint_pos] predicted "
+                                        "s^_{t+1..t+K} of the final MPPI mean (bc_pose: of the bc chunk), env frame",
+                           "plan_score": "record_plan: score_mc of the MPPI mean (plan_lmax / plan_v: max predicted "
+                                         "margin, V_M4 at the horizon; bc_*: the same for the bc chunk)",
                            "ladder_context": cfg.shield.ladder_context}
     out = os.path.join(out_dir, "rollouts.npz")
     np.savez_compressed(out, **arr, **per_ep, **ev, dt=np.float32(dt), joint_names=np.array(robot.joint_names),

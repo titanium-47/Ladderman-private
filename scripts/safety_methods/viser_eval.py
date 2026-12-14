@@ -6,6 +6,10 @@ Pick the env, the method and the episode. Per frame: ground_contact_margin (+1 =
 lambda-reachability and Monte-Carlo supervised values (> 0 = predicts a fall for the expert, trained offline on the
 expert dataset), the damage penalty of the step and its terms, and which policy is acting (expert_*_m4 switch to M4
 when their value goes from <= 0 to > 0). Plots of the whole episode below. Needs only viser + yourdfpy.
+
+Rollouts recorded with record_plan=true (expert_sv_mppi_m4, merge_mppi_rollouts.py) also show the MPPI planner: a pink
+ghost at the predicted state s^_{t+k} of the final MPPI mean (horizon slider k), the predicted pelvis paths of the MPPI
+plan (pink) and of the bc base-policy chunk (grey) over the 25-step horizon, and a plot of the planner diagnostics.
 """
 from __future__ import annotations
 
@@ -31,7 +35,8 @@ from scripts.viser_teachers import (  # noqa: E402
 ENVS = ["safety_training", "rung_removal", "shaky_rungs", "ladder_friction_drop"]
 NAMES = {"m1": "M1 (damage PPO)", "m2": "M2 (DOHJ-mix PPO)", "m4": "M4 (HJ SAC)",
          "expert_sv_m4": "expert -> M4 at MC value alarm", "expert_lambda_m4": "expert -> M4 at lambda value alarm",
-         "expert": "expert (reference)"}
+         "expert_sv_mppi_m4": "expert -> MPPI on M4 at MC value alarm", "expert": "expert (reference)"}
+PLAN_RGBA = (238, 127, 172, 0.55)
 GREEN, ORANGE, RED, BLUE = (40, 180, 80), (245, 150, 30), (220, 40, 40), (40, 110, 230)
 TERMS = ["contact", "joint reaction", "joint torque"]
 
@@ -51,6 +56,15 @@ class EnvData:
         if "reward" in self.a and "tracking" in groups:   # cumulative tracking reward (x dt) per frame
             self.track = np.nancumsum(self.a["reward"][..., groups.index("tracking")], 1)
 
+    def has_plan(self, n) -> bool:
+        return "plan_score" in self.a and bool(np.isfinite(self.a["plan_score"][n]).any())
+
+    def ctrl(self, n) -> str:
+        """Who acts after the switch: the MPPI planner or M4."""
+        if "plan_score" in self.a:
+            return "MPPI" if self.has_plan(n) or "mppi" in self.methods[n // self.E].lower() else "M4"
+        return "MPPI" if "mppi" in self.methods[n // self.E].lower() else "M4"
+
     def index(self, m, k):
         return self.methods.index(m) * self.E + k
 
@@ -59,7 +73,7 @@ class EnvData:
         k = n % self.E
         tag = f"FELL @ {a['fall_step'][n] * dt:.1f}s" if a["fell"][n] else "no fall"
         if a["switch_step"][n] >= 0:
-            tag += f" | -> M4 @ {a['switch_step'][n] * dt:.1f}s"
+            tag += f" | -> {self.ctrl(n)} @ {a['switch_step'][n] * dt:.1f}s"
         if a["event_step"][n] >= 0:
             tag += f" | {self.event} @ {a['event_step'][n] * dt:.1f}s"
         return f"{k:02d}: {tag} | max dmg {np.nanmax(a['damage'][n]):.1f}"
@@ -72,9 +86,12 @@ class EnvData:
         md = (f"**{NAMES.get(m, m)}** on **{self.meta['eval_env']}** ({self.E} episodes): fell **{100 * fell.mean():.0f}%**"
               f"{f', after {ft.mean():.2f} s' if fell.any() else ''}; max damage {np.nanmax(a['damage'][s], 1).mean():.2f}, "
               f"mean damage {np.nanmean(a['damage'][s], 1).mean():.3f} per step")
-        if m.startswith("expert_"):
-            sw = a["switch_step"][s] >= 0
-            md += f"; switched to M4 in {100 * sw.mean():.0f}%"
+        sw = a["switch_step"][s] >= 0
+        if sw.any():
+            md += f"; switched to {self.ctrl(s[0])} in {100 * sw.mean():.0f}%"
+        if "shield_pred_err" in a and np.isfinite(a["shield_pred_err"][s, :, 0]).any():
+            md += (f"; planner 1-step error {np.nanmean(a['shield_pred_err'][s, :, 0]):.4f} rad joints, "
+                   f"{100 * np.nanmean(a['shield_pred_err'][s, :, 1]):.2f} cm root")
         if self.track is not None:
             md += f"; total tracking reward {np.mean([self.track[n, a['length'][n] - 1] for n in s]):.2f}"
         if not self.meta.get("safety_termination", True):
@@ -97,9 +114,13 @@ class Viewer:
         self.robot = ViserUrdf(server, yourdfpy.URDF.load(URDF_PATH), root_node_name="/robot")
         self.ref = ViserUrdf(server, yourdfpy.URDF.load(URDF_PATH), root_node_name="/ref",
                              mesh_color_override=REF_GHOST_RGBA)
+        self.plan_frame = sc.add_frame("/plan", show_axes=False)
+        self.plan = ViserUrdf(server, yourdfpy.URDF.load(URDF_PATH), root_node_name="/plan",
+                              mesh_color_override=PLAN_RGBA)
+        self.plan_frame.visible = False
         self.urdf_joint_names = list(self.robot.get_actuated_joint_names())
         self.ladder_handles, self.path_handle = [], None
-        self.g_plot_v = self.g_plot_d = self.g_plot_p = None
+        self.g_plot_v = self.g_plot_d = self.g_plot_p = self.g_plot_m = None
         self.prog = self.torso_err = None
         gui = server.gui
         with gui.add_folder("Episode"):
@@ -115,12 +136,19 @@ class Viewer:
         with gui.add_folder("Show"):
             self.g_show_ref = gui.add_checkbox("reference ghost", False)
             self.g_show_path = gui.add_checkbox("pelvis path", True)
+        with gui.add_folder("MPPI plan (record_plan rollouts)"):
+            self.g_plan_ghost = gui.add_checkbox("plan ghost (pink)", True)
+            self.g_plan_k = gui.add_slider("ghost horizon k (steps)", 1, 25, 1, 10)
+            self.g_plan_paths = gui.add_checkbox("predicted pelvis paths", True)
+            self.g_plan_info = gui.add_markdown("")
         self.g_env.on_update(lambda _: self.select_env())
         self.g_method.on_update(lambda _: self.select_method())
         self.g_ep.on_update(lambda _: self.select_episode())
         self.g_t.on_update(lambda _: self.draw())
         self.g_show_ref.on_update(lambda _: self.draw())
         self.g_show_path.on_update(lambda _: self.draw())
+        for g in (self.g_plan_ghost, self.g_plan_k, self.g_plan_paths):
+            g.on_update(lambda _: self.draw())
         self.select_env()
 
     @property
@@ -216,13 +244,29 @@ class Viewer:
                         axes=(up.Axis(), up.Axis(label="progress / torso error (m)")), aspect=1.6)
         else:
             kw_p = dict(data=(t, zero), series=(up.Series(label="t (s)"), up.Series(label="(no torso data)")), aspect=1.6)
+        if d.has_plan(n):
+            f0 = lambda x: np.asarray(x[:L], np.float64)  # noqa: E731   (NaN = gaps: the planner is not acting)
+            data = [t, f0(a["plan_score"][n]), f0(a["shield_nominal"][n]), f0(a["plan_lmax"][n]),
+                    f0(a["action_dev"][n]), 10 * f0(a["shield_pred_err"][n, :, 0]), zero]
+            series = [up.Series(label="t (s)"), up.Series(label="plan score_mc", stroke="#ee7fac", width=2.5),
+                      up.Series(label="bc chunk score_mc", stroke="#7f7f7f", width=2),
+                      up.Series(label="plan max predicted margin", stroke="#d62728", width=1.5),
+                      up.Series(label="RMS(a - a_bc)", stroke="#9467bd", width=1.5),
+                      up.Series(label="10 x 1-step joint err (rad)", stroke="#1f77b4", width=1.5),
+                      up.Series(label="0", stroke="#000", dash=(4, 4), width=1)]
+            kw_m = dict(data=tuple(data), series=tuple(series), scales={"x": up.Scale(time=False),
+                        "y": up.Scale(range=(-2.0, 1.5))}, axes=(up.Axis(), up.Axis(label="score < 0 = predicted fall")),
+                        aspect=1.6)
+        else:
+            kw_m = dict(data=(t, zero), series=(up.Series(label="t (s)"), up.Series(label="(no MPPI plan)")), aspect=1.6)
         if self.g_plot_v is None:
             with self.server.gui.add_folder("Plots"):
                 self.g_plot_v = self.server.gui.add_uplot(title="margin and safety values", **kw_v)
+                self.g_plot_m = self.server.gui.add_uplot(title="MPPI planner", **kw_m)
                 self.g_plot_d = self.server.gui.add_uplot(title="damage penalty", **kw_d)
                 self.g_plot_p = self.server.gui.add_uplot(title="task progress (torso vs reference)", **kw_p)
         else:
-            for h, kw in ((self.g_plot_v, kw_v), (self.g_plot_d, kw_d), (self.g_plot_p, kw_p)):
+            for h, kw in ((self.g_plot_v, kw_v), (self.g_plot_m, kw_m), (self.g_plot_d, kw_d), (self.g_plot_p, kw_p)):
                 for k, v in kw.items():
                     setattr(h, k, v)
 
@@ -232,6 +276,7 @@ class Viewer:
             t = int(np.clip(self.g_t.value, 0, self.L - 1))
             sc = self.server.scene
             on_m4 = self.m == "m4" or bool(a["switched"][n, t])
+            who = d.ctrl(n)
             margin = float(a["margin"][n, t])
             col = RED if margin > 0 else (BLUE if on_m4 else GREEN)
             root = a["robot_root_pos"][n, t]
@@ -261,7 +306,8 @@ class Viewer:
                 if "robot_torso_pos" in a:
                     sc.add_icosphere("/torso/robot", radius=0.035, color=(230, 60, 60), position=a["robot_torso_pos"][n, t])
                     sc.add_icosphere("/torso/ref", radius=0.035, color=(40, 200, 80), position=a["ref_torso_pos"][n, t])
-                sc.add_label("/status/text", f"{'M4' if on_m4 else self.m.split('_')[0].upper()}  l={margin:+.0f}  "
+                self.draw_plan(t)
+                sc.add_label("/status/text", f"{who if on_m4 else 'EXPERT'}  l={margin:+.0f}  "
                              f"Vλ={a['v_lambda'][n, t]:+.2f}  V_MC={a['v_sv'][n, t]:+.2f}  dmg={a['damage'][n, t]:.2f}",
                              position=top + np.array([0.0, 0.0, 0.1]), anchor="bottom-center")
             ev, sw, fs = int(a["event_step"][n]), int(a["switch_step"][n]), int(a["fall_step"][n])
@@ -270,7 +316,7 @@ class Viewer:
             self.g_info.content = (
                 f"t = {t * d.dt:.2f} s / {(self.L - 1) * d.dt:.2f} s (episode end: "
                 f"{'1 s after ground contact' if a['terminated'][n] else 'clip end'})  \n"
-                f"acting: **{'M4' if on_m4 else NAMES.get(self.m, self.m).split(' ->')[0]}**  \n"
+                f"acting: **{who if on_m4 else 'expert'}**  \n"
                 f"ground_contact_margin **{margin:+.0f}**, V_lambda **{a['v_lambda'][n, t]:+.3f}**, "
                 f"V_MC **{a['v_sv'][n, t]:+.3f}**  \n"
                 f"damage **{a['damage'][n, t]:.3f}** ({dt_terms})  \n"
@@ -279,10 +325,55 @@ class Viewer:
                    if self.prog is not None else "")
                 + (f"tracking reward so far **{d.track[n, t]:.2f}** (episode total {d.track[n, self.L - 1]:.2f})  \n"
                    if d.track is not None else "") +
-                f"{d.event}: {when(ev)}; switch to M4: {when(sw)}; ground contact: {when(fs)}  \n"
-                f"sphere: green = own policy, blue = M4 acting, red = on the ground. Frame 0 is the reset frame "
+                f"{d.event}: {when(ev)}; switch to {who}: {when(sw)}; ground contact: {when(fs)}  \n"
+                f"sphere: green = expert, blue = {who} acting, red = on the ground. Frame 0 is the reset frame "
                 f"(observations not yet computed, values meaningless)."
             )
+
+    def draw_plan(self, t):
+        """MPPI plan at step t: pink ghost at s^_{t+k}, predicted pelvis paths (plan pink, bc grey)."""
+        d, a, n, sc = self.d, self.d.a, self.n, self.server.scene
+        ok = d.has_plan(n) and np.isfinite(a["plan_score"][n, t])
+        self.plan_frame.visible = bool(ok and self.g_plan_ghost.value)
+        for name in ("plan", "bc"):
+            if getattr(self, f"_{name}_path", None) is not None:
+                getattr(self, f"_{name}_path").remove()
+                setattr(self, f"_{name}_path", None)
+        if not ok:
+            self.g_plan_info.content = "no MPPI plan at this step" if "plan_score" in a else \
+                "(these rollouts were recorded without record_plan)"
+            return
+        P = a["plan_pose"][n, t].astype(np.float32)          # [K, 3 + 4 + J]
+        B = a["bc_pose"][n, t].astype(np.float32)
+        K = P.shape[0]
+        k = int(np.clip(self.g_plan_k.value, 1, K))
+        if self.g_plan_ghost.value:
+            q = P[k - 1, 3:7]
+            self.plan_frame.position = P[k - 1, :3]
+            self.plan_frame.wxyz = q / max(np.linalg.norm(q), 1e-6)
+            self.plan.update_cfg(P[k - 1, 7:][self.idx])
+        if self.g_plan_paths.value:
+            root = a["robot_root_pos"][n, t]
+            self._plan_path = sc.add_spline_catmull_rom("/plan_path", np.concatenate([root[None], P[:, :3]]),
+                                                        color=(238, 127, 172), thickness=0.012)
+            self._bc_path = sc.add_spline_catmull_rom("/bc_path", np.concatenate([root[None], B[:, :3]]),
+                                                      color=(120, 120, 120), thickness=0.008)
+        L = self.L
+        err = ""
+        if t + k < L:
+            e = np.linalg.norm(P[k - 1, :3] - a["robot_root_pos"][n, t + k])
+            ej = np.sqrt(np.mean((P[k - 1, 7:] - a["robot_joint_pos"][n, t + k]) ** 2))
+            err = (f"  \nghost vs the real robot at t+{k}: root {100 * e:.1f} cm, joints {ej:.3f} rad RMS (MPPI replans "
+                   f"every step, so only k = 1 is the model error on the executed action)")
+        pe = a["shield_pred_err"][n, t]
+        self.g_plan_info.content = (
+            f"plan (pink): score_mc **{a['plan_score'][n, t]:+.2f}** (= min(min_k -l(s^_k), -V_M4(s^_K)), < 0 = predicted "
+            f"fall), max predicted margin {a['plan_lmax'][n, t]:+.0f}, V_M4(s^_K) {a['plan_v'][n, t]:+.2f}  \n"
+            f"bc chunk (grey): score_mc **{a['shield_nominal'][n, t]:+.2f}**, max predicted margin "
+            f"{a['bc_lmax'][n, t]:+.0f}, V_M4 {a['bc_v'][n, t]:+.2f}  \n"
+            f"executed action vs bc: RMS {a['action_dev'][n, t]:.3f}; 1-step error of the last step: "
+            f"{np.nan_to_num(pe[0]):.4f} rad joints, {100 * np.nan_to_num(pe[1]):.2f} cm root  \n"
+            f"ghost = s^_(t+{k}) ({k * d.dt:.2f} s ahead) of the final MPPI mean" + err)
 
     def run(self):
         while True:

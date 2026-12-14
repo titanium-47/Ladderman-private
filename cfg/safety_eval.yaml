@@ -32,6 +32,7 @@ mppi_m4:
   dynamics: null
   heads: null
   mppi: {}                      # overrides of MPPIShield.DEFAULTS (lam_dev = the weight of the deviation from the bc chunk)
+record_plan: false              # expert_sv_mppi_m4: keep the planner's predicted trajectories (plan_pose / bc_pose) for viser
 # every env ends its episodes like safety_training: 1 s after the first ground contact (ground_contact_timeout),
 # with the expert's tracking terminations off; the clip end truncates
 safety_termination: true
