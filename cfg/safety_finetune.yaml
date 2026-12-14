@@ -1,0 +1,36 @@
+# scripts/safety_methods/finetune_m4_online.py: real-world-style online SAC finetuning of M4 after the expert's
+# MC value alarm, one rollout at a time.
+defaults:
+  - record
+  - _self_
+
+hydra:
+  run:
+    dir: ${out_dir}/hydra/${now:%Y-%m-%d_%H-%M-%S}
+
+expert_dir: outputs/teachers/paper12/incl57.0_sp0.25
+eval_env: rung_removal          # cfg/task/eval/<name>.yaml: the env the rollouts (and the finetuning) run in
+m4_checkpoint: ???              # train_sac.py method=m4 checkpoint (algo state: actor, critic, targets, optimizers)
+values_dir: ???                 # value_sv.pt (+ value_lambda.pt) of train_values.py
+out_dir: ???                    # ft_ep<k>.pt, episodes.npz, wandb_id.txt
+seed: 1                         # the evals (eval_methods.py) use seed 0
+episodes: 200                   # rollouts, counted whether or not the alarm fires
+save_at: [50, 100, 200]         # ft_ep<k>.pt after k rollouts
+switch_value: sv                # sv (Monte-Carlo supervised) | lambda: the value whose safe -> unsafe flip hands over
+reset_std: 0.3                  # M4's action std is reset to this (its trained std sits at the 1.65 clamp); null keeps it
+log_every: 1                    # print every k episodes
+finetune:                       # merged over the checkpoint's sac cfg (lr, tau, gamma, bins, target=hj are inherited)
+  batch_size: 256
+  utd: 4                        # gradient updates per stored M4 transition, all run after the episode
+  learning_starts: 1000         # stored M4 transitions before the first update
+  critic_warmup_updates: 0      # the critic is pretrained
+task:
+  num_envs: 1                   # one robot
+
+wandb:
+  project: ladderman
+  entity: null
+  group: m4_online
+  mode: online
+  name: null                    # m4_online_<eval_env>_ls<learning_starts>
+  tags: [safety_methods, m4_online]
