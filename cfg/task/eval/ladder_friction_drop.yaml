@@ -9,3 +9,16 @@ randomization:
     friction: 0.001
     start_time_range: [1.0, 3.0]
     freeze_ladder_obs: true
+# Only failure termination: ground contact + 1 s (as in safety_training.yaml). The expert tracking terminations
+# are disabled (null); the time limits (clip end, max episode length) still truncate the episode.
+termination:
+  cum_body_pos_error: null
+  cum_body_ori_error: null
+  cum_body_z_error: null
+  cum_foot_both_lost_contact: null
+  cum_foot_any_lost_contact: null
+  cum_body_pos_error_local: null
+  cum_body_ori_error_local: null
+  cum_ladder_lost_contact_steps: null
+  ground_contact_timeout:
+    delay_s: 1.0
