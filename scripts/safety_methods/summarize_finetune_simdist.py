@@ -54,6 +54,34 @@ def eval_row(d, sub):
     return r
 
 
+LOG_RE = re.compile(r"\[dft \S+ ep (\d+)\] switched (\d+)/(\d+) fell (\d+) \(after switch (\d+)\).*?upd (\d+)")
+
+
+def log_episodes(path):
+    """Per-rollout rows from the per-batch lines of finetune.log, for runs that are still going (episodes.npz is only
+    written at the save points). Only the switch and fall counts are logged, so the time and damage panels are NaN and
+    the falls inside a batch are assigned to its first rollouts (exact for rolling means over whole batches)."""
+    if not os.path.exists(path):
+        return None
+    sw, fa, upd, c, seen = [], [], [], 0, set()
+    with open(path, errors="ignore") as f:
+        for m in LOG_RE.finditer(f.read()):
+            k, ns, nr, _, nf, nu = map(int, m.groups())
+            if k in seen:
+                continue
+            seen.add(k)
+            sw += [1] * ns + [0] * (nr - ns)
+            fa += [1] * nf + [0] * (nr - nf)
+            upd += [c] * nr  # updates done before these rollouts
+            c += nu
+    if not sw:
+        return None
+    n = len(sw)
+    return {"switched": np.array(sw), "fell_after_switch": np.array(fa), "fell": np.array(fa),
+            "updates": np.array(upd), "m4_steps": np.full(n, np.nan), "max_damage": np.full(n, np.nan),
+            "dt": 0.02}
+
+
 def collect(sd_root, ql_root, envs):
     """{env: {"series": {name: {k: row}}, "base": {kind: row}, "train": {name: episodes}}}"""
     out = {}
@@ -71,6 +99,9 @@ def collect(sd_root, ql_root, envs):
             res["series"]["simdist"] = rows
         if os.path.exists(os.path.join(ds, "episodes.npz")):
             res["train"]["simdist"] = dict(np.load(os.path.join(ds, "episodes.npz")))
+        lg = log_episodes(os.path.join(ds, "finetune.log"))
+        if lg is not None and len(lg["fell"]) > len(res["train"].get("simdist", {}).get("fell", [])):
+            res["train"]["simdist"] = lg
         dq = os.path.join(ql_root, e) if ql_root else None
         if dq and os.path.isdir(dq):
             if os.path.exists(os.path.join(dq, "eval_ep0", "rollouts.npz")):
@@ -152,11 +183,15 @@ def plot(root, data):
     fig, axs = plt.subplots(len(STATS), len(envs), figsize=(5.2 * len(envs), 3.0 * len(STATS)), dpi=110, squeeze=False)
     for j, e in enumerate(envs):
         for i, key in enumerate(STATS):
-            lines(axs[i, j], e, key, legend=(i == 0 and j == 0))
+            lines(axs[i, j], e, key, legend=False)
         axs[0, j].set_title(ENV_TITLES.get(e, e), fontsize=10)
+    from matplotlib.lines import Line2D
+    hs = [Line2D([], [], color=c, marker="o", lw=2, label=lab) for lab, c in SERIES.values()]
+    hs += [Line2D([], [], color=c, ls="--", lw=1, label=f"{lab} (rollout 0)") for lab, c in BASE.values()]
+    fig.legend(handles=hs, loc="upper center", bbox_to_anchor=(0.5, 0.968), ncol=len(hs), frameon=False, fontsize=9)
     fig.suptitle("expert → safety controller at the MC alarm, finetuned online on the same env: SimDist (dynamics "
                  "only, MPPI on M4) vs Q-learning (SAC on M4); eval 100 episodes, ± s.e.", fontsize=11)
-    fig.tight_layout(rect=(0, 0, 1, 0.975))
+    fig.tight_layout(rect=(0, 0, 1, 0.955))
     fig.savefig(os.path.join(pdir, "ft_overview.png"))
     plt.close(fig)
 
