@@ -183,6 +183,8 @@ def main(cfg):
     armed = torch.zeros(N, dtype=torch.bool, device=dev)                # the switch value was <= 0 at some s_t, t >= 1
     switched = torch.zeros(N, dtype=torch.bool, device=dev)
     terminated_end = torch.zeros(N, dtype=torch.bool, device=dev)
+    term_keys = list(base.termination_funcs.keys())
+    term_fired = torch.zeros(N, len(term_keys), dtype=torch.bool, device=dev)   # the terms that ended the episode
     t0 = time.time()
     with torch.inference_mode(), set_exploration_type(ExplorationType.MODE):
         td = env.reset()
@@ -233,7 +235,11 @@ def main(cfg):
             fall_step[alive & (fall_step < 0) & (m_next > 0)] = t + 1
             length[alive] += 1
             done = nxt["terminated"].reshape(N) | nxt["truncated"].reshape(N)
-            terminated_end |= alive & nxt["terminated"].reshape(N)
+            end_now = alive & nxt["terminated"].reshape(N)
+            if term_keys and end_now.any():
+                flags = torch.stack([nxt["stats", "termination", k].reshape(N) > 0 for k in term_keys], -1)
+                term_fired[end_now] = flags[end_now]
+            terminated_end |= end_now
             alive &= ~done
             td = step_mdp(td)
             if t % 100 == 0:
@@ -256,7 +262,8 @@ def main(cfg):
               for k, v in event.items() if isinstance(v, torch.Tensor)}
     per_ep = dict(method_id=method_id.cpu().numpy(), length=length.cpu().numpy(), fall_step=fall_step.cpu().numpy(),
                   fell=(fall_step >= 0).cpu().numpy(), switch_step=switch_step.cpu().numpy(),
-                  terminated=terminated_end.cpu().numpy(), event_step=event_step.cpu().numpy())
+                  terminated=terminated_end.cpu().numpy(), event_step=event_step.cpu().numpy(),
+                  term_fired=term_fired.cpu().numpy(), term_keys=np.array(term_keys))
     meta = {"eval_env": cfg.eval_env, "methods": methods, "episodes_per_method": E, "seed": int(cfg.seed),
             "expert_dir": cfg.expert_dir, "expert_checkpoint": cfg.checkpoint_path, "checkpoints": ckpt,
             "values_dir": values_dir, "dt": dt, "clip_steps": T, "event_name": event["name"] if event is not None else None,
@@ -270,11 +277,13 @@ def main(cfg):
                         ladder_size=np.array([c.spawn.size for c in ladder.cfg.rigid_objects.values()], np.float32),
                         methods=np.array(methods), meta=json.dumps(meta))
     fell = per_ep["fell"]
+    tf = per_ep["term_fired"]
     for i, m in enumerate(methods):
         s = per_ep["method_id"] == i
         print(f"[eval] {cfg.eval_env} {m}: fell {fell[s].mean():.2f}, mean len {per_ep['length'][s].mean():.0f}, "
               f"switched {(per_ep['switch_step'][s] >= 0).mean():.2f}, "
-              f"max damage {np.nanmax(arr['damage'][s], 1).mean():.2f}, mean damage {np.nanmean(arr['damage'][s], 1).mean():.3f}",
+              f"max damage {np.nanmax(arr['damage'][s], 1).mean():.2f}, mean damage {np.nanmean(arr['damage'][s], 1).mean():.3f}; "
+              f"ended by " + (", ".join(f"{k} {int(tf[s, j].sum())}" for j, k in enumerate(term_keys) if tf[s, j].any()) or "-"),
               flush=True)
     print(f"[eval] saved {out} ({meta['minutes']:.1f} min)", flush=True)
     sys.stdout.flush()
