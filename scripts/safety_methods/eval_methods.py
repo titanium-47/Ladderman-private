@@ -12,6 +12,14 @@ Methods (cfg.methods; env n runs method n // episodes):
                        unsafe (V > 0), then m4 for the rest of the episode
     expert_lambda_m4   the same with the lambda-reachability value
     expert             (optional) the expert alone
+    shield_mc          model-based shield on the expert (simdist.md, active_adaptation/safety_methods/model_shield.py):
+                       every step the expert's nominal action chunk is rolled through the dynamics model; if any
+                       predicted state has ground_contact_margin > 0 (FK) or V_MC(last) > 0, the first action of an MPPI
+                       plan (score = min(min_k -margin, -V_MC(last))) replaces the expert's action for this step
+    shield_mc_dev      the same, score - lam_dev * mean (a - a_nominal)^2
+    shield_dmg         the same with score = -(sum_k gamma^k d_hat + gamma^K V_dmg(last)); fires when the nominal
+                       chunk's cost exceeds the calibrated threshold (heads.pt thresholds.dmg)
+    shield_dmg_dev     the same with the deviation penalty
 
 With safety_termination=false the expert's own terminations end the episodes instead (eval_env=nominal +
 safety_termination=false = the expert's training env, used for the tracking reward).
@@ -57,7 +65,8 @@ from scripts.safety_methods.common import abspath, add_damage_group, add_margin_
 
 ACTOR_GROUPS = ["command", "policy", "object", "priv"]
 SWITCH_METHODS = {"expert_sv_m4": "sv", "expert_lambda_m4": "lambda"}
-KNOWN = ("expert", "m1", "m2", "m4", *SWITCH_METHODS)
+SHIELD_METHODS = {"shield_mc": (0, False), "shield_mc_dev": (0, True), "shield_dmg": (1, False), "shield_dmg_dev": (1, True)}
+KNOWN = ("expert", "m1", "m2", "m4", *SWITCH_METHODS, *SHIELD_METHODS)
 
 
 def load_value(path, dev):
@@ -89,6 +98,8 @@ def main(cfg):
         assert m in KNOWN, f"unknown method {m} (known: {KNOWN})"
     E = int(cfg.episodes)
     ckpt = {k: abspath(cfg.get(f"{k}_checkpoint")) for k in ("m1", "m2", "m4")}
+    if any(m in SHIELD_METHODS for m in methods):
+        ckpt["dynamics"], ckpt["heads"] = abspath(cfg.shield.dynamics), abspath(cfg.shield.heads)
     values_dir = abspath(cfg.values_dir)
     cfg.task.num_envs = E * len(methods)
     cfg = expert_task_cfg(cfg)          # the expert's task + cfg/task/eval/<eval_env>.yaml
@@ -170,12 +181,54 @@ def main(cfg):
         if m in methods:
             switch_v[sel[m]] = ("sv", "lambda").index(v)
 
+    # ---- model-based shield (shield_* methods)
+    shield = None
+    shielded = torch.zeros(N, dtype=torch.bool, device=dev)
+    if any(m in SHIELD_METHODS for m in methods):
+        from active_adaptation.safety_methods.model_shield import Dynamics, MPPIShield, StateHeads, TorchFK
+        dyn = Dynamics(ckpt["dynamics"], dev)
+        heads = StateHeads(ckpt["heads"], dev)
+        fk = TorchFK(robot.joint_names, dev)
+        mppi_cfg = OmegaConf.to_container(cfg.shield.mppi)
+        shield = MPPIShield(dyn, heads, fk, N, dev, mppi_cfg, seed=int(cfg.seed))
+        kind = torch.zeros(N, dtype=torch.long, device=dev)
+        lam = torch.zeros(N, device=dev)
+        for m, (k_, use_dev) in SHIELD_METHODS.items():
+            if m in methods:
+                shielded |= sel[m]
+                kind[sel[m]] = k_
+                lam[sel[m]] = float(shield.c["lam_dev"]) if use_dev else 0.0
+        thr_val = float(cfg.shield.dmg_threshold) if cfg.shield.dmg_threshold is not None else float(heads.thresholds["dmg"])
+        thresh = torch.full((N,), thr_val, device=dev)
+        Kh = shield.K
+        mot_idx = list(cmd.dataset.joint_names)
+        a_idx_motion = [mot_idx.index(j) for j in am.joint_names]
+        q_def_a, scale_a = am.default_joint_pos[:, am.joint_ids], am.action_scaling
+        fs0 = int(cmd.future_steps[0])
+        print(f"[eval] shield: dynamics {ckpt['dynamics']}, heads {ckpt['heads']}, dmg threshold {thr_val:.3f}, "
+              f"mppi {shield.c}", flush=True)
+
+        def future_ref_action(t_obs):
+            """[N, K, A] ref_joint_pos_action_policy at frames t .. t + K - 1 (the clip end repeats)."""
+            sl = cmd.dataset.get_slice(cmd.motion_ids, t_obs, steps=fs0 + torch.arange(Kh, device=dev))
+            return (sl.joint_pos[..., a_idx_motion] - q_def_a[:, None]) / scale_a
+
+    shield_nominal = torch.full((N,), float("nan"), device=dev)
+    pred_next = None                       # the dynamics model's 1-step prediction of s_{t+1} (shielded envs)
+    pred_err = torch.full((N, 2), float("nan"), device=dev)
+    action_dev = torch.full((N,), float("nan"), device=dev)
+    ctx0 = None
+    acting = torch.zeros(N, dtype=torch.bool, device=dev)
+    shield_steps = torch.zeros(N, dtype=torch.long, device=dev)
+    ref_err = []
     event = getattr(base, "eval_event", None)
     slip_ladder = getattr(base, "ladder_slippery", None)
     T = int(cmd.dataset.lengths[0].item())
     keys_f = ["robot_root_pos", "robot_root_quat", "robot_joint_pos", "ref_root_pos", "ref_root_quat", "ref_joint_pos",
               "ladder_pos", "ladder_quat", "margin", "v_sv", "v_lambda", "damage", "damage_terms", "reward",
               "robot_torso_pos", "ref_torso_pos"]
+    if shield is not None:
+        keys_f += ["shield_nominal", "shield_pred_err", "action_dev"]
     buf = {k: [] for k in keys_f + ["ladder_slippery", "switched", "valid"]}
     alive = torch.ones(N, dtype=torch.bool, device=dev)
     length = torch.zeros(N, dtype=torch.long, device=dev)
@@ -203,7 +256,7 @@ def main(cfg):
                 armed |= (switch_v >= 0) & (v <= 0)
             action = torch.zeros(N, am.action_dim, device=dev)
             for m in methods:
-                own = "expert" if m in SWITCH_METHODS else m
+                own = "expert" if (m in SWITCH_METHODS or m in SHIELD_METHODS) else m
                 if sel[m].any():
                     a = acts[own](td)
                     action[sel[m]] = a[sel[m]]
@@ -219,15 +272,60 @@ def main(cfg):
                 slippery = base.ladder_render_slippery.clone()
                 sp, sq = ladder_pose_physx(slip_ladder, N)
                 lp[slippery], lq[slippery] = sp[slippery], sq[slippery]
+            if shield is not None:
+                rq = robot.data.root_link_quat_w
+                s_now = torch.cat([robot.data.root_link_pos_w - origins, torch.where(rq[:, :1] < 0, -rq, rq),
+                                   robot.data.root_com_lin_vel_w, robot.data.root_com_ang_vel_w,
+                                   robot.data.joint_pos, robot.data.joint_vel], -1)
+                shield.push_state(s_now)
+                # 1-step model error of the previous step's executed action: joint pos RMSE (rad), root pos error (m)
+                pred_err = torch.full((N, 2), float("nan"), device=dev)
+                if pred_next is not None:
+                    pm = pred_next[0]
+                    e = s_now[pm] - pred_next[1]
+                    pred_err[pm] = torch.stack([e[:, dyn.sl["joint_pos"]].pow(2).mean(-1).sqrt(),
+                                                e[:, dyn.sl["root_pos"]].norm(dim=-1)], -1)
+                r_fut = future_ref_action(cmd.t - 1)
+                if t >= 1:
+                    ref_err.append(float((r_fut[:, 0] - td["ref_joint_pos_"]).abs().max()))
+                a_exp = action
+                nominal = r_fut + (a_exp[:, None] - r_fut[:, :1])
+                ctx = torch.cat([(lp - origins[:, None]).flatten(1), lq.flatten(1)], -1)
+                # the dataset's ladder context is (almost) constant per episode (normalization std ~1e-4 .. 3e-2): a
+                # moved / removed rung (rung_removal: z = -50) would be far out of distribution. "initial" = the ladder
+                # as at the episode start (the model sees perturbations only through the robot's states)
+                if ctx0 is None:
+                    ctx0 = ctx.clone()
+                if cfg.shield.ladder_context == "initial":
+                    ctx = ctx0
+                mask = shielded & alive & shield.ready() & (t >= dyn.H)
+                a_sh, acting, nom = shield.step(ctx, nominal, kind, lam, thresh, mask)
+                shield_nominal = nom
+                action = torch.where(acting[:, None], a_sh, action)
+                switch_step[acting & (switch_step < 0)] = t
+                shield_steps += acting.long()
+                pm = mask.clone()
+                if pm.any():
+                    ids = pm.nonzero().squeeze(-1)
+                    a_win = torch.cat([shield.a_prev[ids], action[ids, None]], 1)
+                    pred_next = (pm, dyn.step(shield.s_hist[ids], a_win, dyn.norm_ctx(ctx[ids])))
+                else:
+                    pred_next = None
+                action_dev = torch.where(pm, (action - a_exp).pow(2).mean(-1).sqrt(), torch.nan)
+                shield.push_action(action)
             rec = {"robot_root_pos": robot.data.root_link_pos_w - origins, "robot_root_quat": robot.data.root_link_quat_w,
                    "robot_joint_pos": robot.data.joint_pos, "ref_root_pos": ref.body_pos_w[:, root],
                    "ref_root_quat": ref.body_quat_w[:, root], "ref_joint_pos": ref.joint_pos[:, cmd.asset_joint_idx_motion],
                    "ladder_pos": lp - origins[:, None], "ladder_quat": lq, "margin": margin, "v_sv": vs, "v_lambda": vl,
-                   "ladder_slippery": slippery, "switched": switched.clone(), "valid": alive.clone(),
+                   "ladder_slippery": slippery, "switched": switched | acting, "valid": alive.clone(),
                    # torso_link (tracking keypoint) of the robot and of the reference, env frame; the reference is
                    # recorded on every frame of the clip, also after the episode end (the task-progress path)
                    "robot_torso_pos": cmd.robot_body_pos_w[:, torso_k] - origins,
                    "ref_torso_pos": cmd.ref_body_pos_w[:, torso_k] - origins}
+            if shield is not None:
+                rec["shield_nominal"] = shield_nominal
+                rec["shield_pred_err"] = pred_err
+                rec["action_dev"] = action_dev
             td["action"] = action
             td = env.step(td)
             nxt = td["next"]
@@ -251,15 +349,18 @@ def main(cfg):
             td = step_mdp(td)
             if t % 100 == 0:
                 print(f"[eval] step {t}/{T - 1} alive {int(alive.sum())}/{N} switched {int(switched.sum())} "
+                      f"shield acting {int(acting.sum())} "
                       f"fell {int((fall_step >= 0).sum())} ({time.time() - t0:.0f}s)", flush=True)
             if not alive.any():
                 break
 
     arr = {k: torch.stack(v, 1).numpy() for k, v in buf.items()}   # [N, T, ...]
     valid = arr["valid"]
-    for k in ("margin", "v_sv", "v_lambda", "damage"):
+    for k in ("margin", "v_sv", "v_lambda", "damage") + (("shield_nominal", "action_dev") if shield is not None else ()):
         arr[k] = np.where(valid, arr[k], np.nan).astype(np.float32)
     arr["damage_terms"] = np.where(valid[..., None], arr["damage_terms"], np.nan).astype(np.float32)
+    if shield is not None:
+        arr["shield_pred_err"] = np.where(valid[..., None], arr["shield_pred_err"], np.nan).astype(np.float32)
     arr["reward"] = np.where(valid[..., None], arr["reward"], np.nan).astype(np.float32)
     for k in keys_f:
         arr[k] = arr[k].astype(np.float32)
@@ -270,7 +371,8 @@ def main(cfg):
     per_ep = dict(method_id=method_id.cpu().numpy(), length=length.cpu().numpy(), fall_step=fall_step.cpu().numpy(),
                   fell=(fall_step >= 0).cpu().numpy(), switch_step=switch_step.cpu().numpy(),
                   terminated=terminated_end.cpu().numpy(), event_step=event_step.cpu().numpy(),
-                  term_fired=term_fired.cpu().numpy(), term_keys=np.array(term_keys))
+                  term_fired=term_fired.cpu().numpy(), term_keys=np.array(term_keys),
+                  shield_steps=shield_steps.cpu().numpy())
     meta = {"eval_env": cfg.eval_env, "methods": methods, "episodes_per_method": E, "seed": int(cfg.seed),
             "expert_dir": cfg.expert_dir, "expert_checkpoint": cfg.checkpoint_path, "checkpoints": ckpt,
             "values_dir": values_dir, "dt": dt, "clip_steps": T, "event_name": event["name"] if event is not None else None,
@@ -278,6 +380,17 @@ def main(cfg):
             "reward_groups": dmg_names, "terminations": list(base.termination_funcs.keys()),
             "damage_units": "reward units: -(damage group reward) = term sum x step_dt, per step",
             "minutes": (time.time() - t0) / 60}
+    if shield is not None:
+        meta["shield"] = {"mppi": shield.c, "dmg_threshold": thr_val, "heads_thresholds": heads.thresholds,
+                          "ref_chunk_max_err": max(ref_err) if ref_err else None,
+                          "switched": "shield_*: the MPPI action replaced the expert's at that frame",
+                          "shield_nominal": "shield_*: nominal chunk score_mc (margin shield, < 0 fires) or damage cost",
+                          "shield_pred_err": "shield_*: [joint pos RMSE rad, root pos error m] of the model's 1-step "
+                                             "prediction of s_t from s_{t-1} and the executed action",
+                          "action_dev": "shield_*: RMS (executed action - expert action), action units",
+                          "ladder_context": cfg.shield.ladder_context}
+        print(f"[eval] shield: future-ref chunk vs ref_joint_pos_ obs, max abs err {meta['shield']['ref_chunk_max_err']}",
+              flush=True)
     out = os.path.join(out_dir, "rollouts.npz")
     np.savez_compressed(out, **arr, **per_ep, **ev, dt=np.float32(dt), joint_names=np.array(robot.joint_names),
                         ladder_names=np.array(list(ladder.cfg.rigid_objects.keys())),
@@ -288,7 +401,7 @@ def main(cfg):
     for i, m in enumerate(methods):
         s = per_ep["method_id"] == i
         print(f"[eval] {cfg.eval_env} {m}: fell {fell[s].mean():.2f}, mean len {per_ep['length'][s].mean():.0f}, "
-              f"switched {(per_ep['switch_step'][s] >= 0).mean():.2f}, "
+              f"switched {(per_ep['switch_step'][s] >= 0).mean():.2f}, shield steps {per_ep['shield_steps'][s].mean():.0f}, "
               f"max damage {np.nanmax(arr['damage'][s], 1).mean():.2f}, mean damage {np.nanmean(arr['damage'][s], 1).mean():.3f}; "
               f"ended by " + (", ".join(f"{k} {int(tf[s, j].sum())}" for j, k in enumerate(term_keys) if tf[s, j].any()) or "-"),
               flush=True)

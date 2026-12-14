@@ -29,15 +29,21 @@ import os
 import numpy as np
 
 ENVS = ["safety_training", "rung_removal", "shaky_rungs", "ladder_friction_drop"]
-ENV_TITLES = {"safety_training": "safety training (pushes)", "rung_removal": "rung removal",
+ENV_TITLES = {"nominal": "expert training env", "safety_training": "safety training (pushes)", "rung_removal": "rung removal",
               "shaky_rungs": "shaky rungs", "ladder_friction_drop": "ladder friction drop"}
 LABELS = {"m1": "M1\ndamage PPO", "m2": "M2\nDOHJ-mix PPO", "m4": "M4\nHJ SAC", "expert_sv_m4": "expert → M4\n(MC value)",
-          "expert_lambda_m4": "expert → M4\n(λ-reach value)", "expert": "expert\n(reference)"}
+          "expert_lambda_m4": "expert → M4\n(λ-reach value)", "expert": "expert\n(reference)",
+          # model-based shields (simdist.md)
+          "shield_mc": "shield: margin\n+ V_MC", "shield_mc_dev": "shield: margin\n+ V_MC + dev.",
+          "shield_dmg": "shield: damage\n+ V_dmg", "shield_dmg_dev": "shield: damage\n+ V_dmg + dev."}
 SHORT = {"m1": "M1", "m2": "M2", "m4": "M4", "expert_sv_m4": "exp→M4\nMC", "expert_lambda_m4": "exp→M4\nλ",
-         "expert": "expert"}
+         "expert": "expert", "shield_mc": "sh. MC", "shield_mc_dev": "sh. MC\n+dev", "shield_dmg": "sh. dmg",
+         "shield_dmg_dev": "sh. dmg\n+dev"}
 # categorical slots 1-5 of the dataviz reference palette in fixed order; the reference baseline in neutral grey
 COLORS = {"m1": "#257de0", "m2": "#f47230", "m4": "#00b894", "expert_sv_m4": "#f2a600", "expert_lambda_m4": "#ee7fac",
-          "expert": "#9a9a9a"}
+          "expert": "#9a9a9a",
+          # shields: slots 1-4 again (they are plotted without M1-M4)
+          "shield_mc": "#257de0", "shield_mc_dev": "#f47230", "shield_dmg": "#00b894", "shield_dmg_dev": "#f2a600"}
 STATS = {
     "fall_rate": ("fall rate (%)", "episodes with a ground contact (ground_contact_margin > 0)"),
     "time_to_fall": ("time to fall (s)", "episode start → first ground contact, episodes that fell"),
@@ -340,6 +346,8 @@ def plot_triggers(root, trig, envs):
 
 TRACK_ENVS = {"safety_training": "safety training env (pushes; ends 1 s after ground contact)",
               "nominal": "expert training env (no perturbation; ends 1 s after ground contact)"}
+ALL_TRACK_TITLES = dict(TRACK_ENVS, rung_removal="rung removal", shaky_rungs="shaky rungs",
+                        ladder_friction_drop="ladder friction drop")
 
 
 def tracking(root, envs, group="tracking"):
@@ -396,7 +404,7 @@ def plot_tracking(root, rows, methods, envs):
     for e in envs:
         fig, ax = plt.subplots(figsize=(7.2, 4.0), dpi=150)
         bars(ax, e, "total", "total tracking reward per episode")
-        ax.set_title(f"{TRACK_ENVS.get(e, e)}\ntotal tracking reward (sum of the `tracking` group, x dt; mean episode "
+        ax.set_title(f"{ALL_TRACK_TITLES.get(e, e)}\ntotal tracking reward (sum of the `tracking` group, x dt; mean episode "
                      f"length in brackets; n = {n} / method, ± s.e.)", fontsize=9)
         fig.tight_layout()
         p = os.path.join(pdir, f"tracking_return__{e}.png")
@@ -407,7 +415,7 @@ def plot_tracking(root, rows, methods, envs):
     for j, e in enumerate(envs):
         bars(axs[0, j], e, "total", "total tracking reward / episode", SHORT)
         bars(axs[1, j], e, "per_step", "tracking reward per step", SHORT)
-        axs[0, j].set_title(TRACK_ENVS.get(e, e), fontsize=10)
+        axs[0, j].set_title(ALL_TRACK_TITLES.get(e, e), fontsize=10)
     fig.tight_layout()
     fig.savefig(os.path.join(pdir, "tracking_overview.png"))
     plt.close(fig)
@@ -515,7 +523,7 @@ def plot_progress(root, rows, methods, envs):
         for key, (ylab, sub) in PROGRESS_STATS.items():
             fig, ax = plt.subplots(figsize=(7.2, 4.0), dpi=150)
             bars(ax, e, key)
-            ax.set_title(f"{TRACK_ENVS.get(e, e)}: {ylab}\n{sub} (n = {n} / method, ± s.e.)", fontsize=9)
+            ax.set_title(f"{ALL_TRACK_TITLES.get(e, e)}: {ylab}\n{sub} (n = {n} / method, ± s.e.)", fontsize=9)
             fig.tight_layout()
             p = os.path.join(pdir, f"{key}__{e}.png")
             fig.savefig(p)
@@ -526,7 +534,7 @@ def plot_progress(root, rows, methods, envs):
     for j, e in enumerate(envs):
         for i, key in enumerate(PROGRESS_STATS):
             bars(axs[i, j], e, key, SHORT)
-        axs[0, j].set_title(TRACK_ENVS.get(e, e), fontsize=10)
+        axs[0, j].set_title(ALL_TRACK_TITLES.get(e, e), fontsize=10)
     fig.tight_layout()
     fig.savefig(os.path.join(pdir, "progress_overview.png"))
     plt.close(fig)
@@ -553,7 +561,9 @@ def plot_progress(root, rows, methods, envs):
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("root")
-    ap.add_argument("--envs", nargs="+", default=None)
+    ap.add_argument("--envs", nargs="+", default=None, help="envs of the main statistics (default: ENVS)")
+    ap.add_argument("--track-envs", nargs="+", default=None,
+                    help="envs of the tracking reward and task progress (default: TRACK_ENVS)")
     a = ap.parse_args()
     envs = a.envs or [e for e in ENVS if os.path.exists(os.path.join(a.root, e, "rollouts.npz"))]
     methods = None
@@ -565,7 +575,7 @@ def main():
         print(open(markdown(a.root, rows, methods, envs, raw)).read())
         if "expert" in methods:
             plot_triggers(a.root, value_triggers(a.root, envs), envs)
-    tenvs = [e for e in TRACK_ENVS if os.path.exists(os.path.join(a.root, e, "rollouts.npz"))]
+    tenvs = [e for e in (a.track_envs or TRACK_ENVS) if os.path.exists(os.path.join(a.root, e, "rollouts.npz"))]
     if tenvs:
         trk = tracking(a.root, tenvs)
         methods = methods or list(trk[(tenvs[0], "_meta")]["methods"])

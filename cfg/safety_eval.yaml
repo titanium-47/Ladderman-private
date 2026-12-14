@@ -15,10 +15,17 @@ seed: 0
 # m1 / m2: PPO fine-tunes of the expert (train_ppo.py); m4: HJ SAC safety policy (train_sac.py method=m4);
 # expert_<value>_m4: the expert until the supervised value goes from safe (V <= 0) to unsafe (V > 0), then m4
 methods: [m1, m2, m4, expert_sv_m4, expert_lambda_m4]
-m1_checkpoint: ???
-m2_checkpoint: ???
-m4_checkpoint: ???              # latest_{a,b}.pt / snapshot_*.pt / final.pt of train_sac.py
+m1_checkpoint: null             # required by m1 / m2 / m4 (and expert_*_m4)
+m2_checkpoint: null
+m4_checkpoint: null              # latest_{a,b}.pt / snapshot_*.pt / final.pt of train_sac.py
 values_dir: ???                 # value_sv.pt + value_lambda.pt of train_values.py
+# shield_* methods (model-based shield, simdist.md): dynamics model (train_dynamics.py), heads (train_model_heads.py)
+shield:
+  dynamics: null
+  heads: null
+  ladder_context: initial       # initial: the ladder as at the episode start; current: the ladder now
+  dmg_threshold: null           # null: the calibrated heads.pt thresholds.dmg
+  mppi: {}                      # overrides of model_shield.MPPIShield.DEFAULTS (SimDist quadruped params, init_std 0.5)
 # every env ends its episodes like safety_training: 1 s after the first ground contact (ground_contact_timeout),
 # with the expert's tracking terminations off; the clip end truncates
 safety_termination: true

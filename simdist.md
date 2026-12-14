@@ -1,0 +1,154 @@
+# Model-based shielding on the incl57.0_sp0.25 expert (SimDist-style MPPI)
+
+Branch `simdist-shield` (based on `safety-eval`). Reference: SimDist, arXiv 2603.15759 (RSS 2026). Its MPPI is
+`simdist/control/mppi.py` in github.com/CLeARoboticsLab/simdist, a TD-MPC-style MPPI. This file records every design
+decision, so the experiment can be re-read later.
+
+## Request (2026-12-13)
+
+1. **Method 1 (margin shield):** the pretrained dynamics model, the MC supervised value and the ground-truth
+   ground-contact margin. MPPI rollouts run on top of the expert. Rollouts are scored by the min of the cost (value) and
+   the margin over the states along the rollout.
+2. **Method 2 (damage shield):** as 1, but a value function is trained on the damage penalty (SimDist-like, same dataset
+   as the dynamics model). Trajectory cost = sum of the damage penalty at each predicted state + the value at the
+   terminal state.
+
+**Environments:**
+- the expert training env (`nominal`);
+- `safety_training`;
+- the eval envs `rung_removal`, `shaky_rungs`, `ladder_friction_drop`.
+
+**Metrics:**
+- the ones in `outputs/safety_eval/*/plots/overview.png`: fall rate, time to fall, max damage, mean damage;
+- the task-progress metrics from the safety-eval session (`summarize_eval.py`, commit a480bc4): mean torso position
+  tracking error, peak torso climb, progress fraction.
+
+**Baseline:** the expert alone, only.
+
+## Decisions made by the user
+
+| # | Question | Decision |
+|---|---|---|
+| 1 | How the shield sits on the expert | **Shield, per step.** Each step, the expert's nominal action chunk is rolled through the dynamics model. If it is predicted unsafe, the MPPI action is applied instead. Control goes back to the expert once its chunk is predicted safe again. |
+| 2 | Evaluating costs on predicted states (the pretrained MC value reads expert-obs features that the model does not predict; damage needs forces) | **Retrain on the model state.** The MC value is retrained with the same labels and dataset on the dynamics model's input (5-step state/action history + ladder). The true margin is computed by forward kinematics on predicted states. Method 2 learns a damage reward head on the same input, like SimDist's reward model. |
+| 3 | Margin shape / tie-break for method 1 | **Try both:** (a) binary ground-contact margin only; (b) binary margin + a small penalty for deviating from the expert's nominal actions. |
+| 4 | MPPI proposals and hyperparameters | **Ref chunk + SimDist quadruped parameters** (table below). init_std is lowered from 2.0 to 0.5 action units. |
+| 5 | Method 2 trigger (when the expert chunk is "unsafe") | **Calibrated threshold.** The shield fires when the predicted cost of the expert chunk exceeds a threshold, set so that it fires on about 2% of steps of unperturbed expert climbs in the dataset. |
+| 6 | Method 2 value training | **MC damage-to-go.** Regress the expert's discounted Monte-Carlo damage return, γ = 0.99 (the planner's discount), cut at episode ends. This mirrors SimDist regressing the expert's value. |
+| 7 | Method 2 variants | **Both:** with and without the expert-deviation penalty. So 4 shielded methods + the expert baseline. |
+
+## Methods evaluated
+
+| name | score of a rollout (higher = better) | shield trigger on the expert chunk |
+|---|---|---|
+| `expert` | — (the expert alone) | — |
+| `shield_mc` | min( min_k −ℓ(ŝ_k), −V_MC(ŝ_H) ) | any ℓ(ŝ_k) > 0 or V_MC(ŝ_H) > 0 |
+| `shield_mc_dev` | the same − λ_dev · D | the same |
+| `shield_dmg` | −( Σ_k γ^k d̂(ŝ_k) + γ^H V_dmg(ŝ_H) ) | predicted cost > calibrated threshold (decision 5) |
+| `shield_dmg_dev` | the same − λ_dev · D | the same |
+
+**Symbols:**
+- ℓ = ground_contact_margin (+1 if a non-foot link origin is below 0.12 m, else −1), computed by FK from the predicted
+  root pose and joint positions.
+- V_MC = the retrained MC supervised value (> 0 predicts a fall).
+- d̂ = the learned damage reward head.
+- V_dmg = the MC damage-to-go value.
+- D = mean over the horizon and the action dims of (a_k − a_k^nom)².
+
+## Implementation defaults (my choices, not asked; change if needed)
+
+**Dynamics model:**
+- Uses `dynamics/v2` (Hyak `safety_methods/dynamics/v2`). It has lower validation error than v1: 1-step normalized MSE
+  0.45 vs 0.58; 25-step open-loop root position RMSE 4.2 cm vs 4.4 cm.
+- 5-step history; it predicts s_{t+1} − s_t.
+
+**Nominal (expert) chunk:**
+- a_k^nom = r(t+k) + (a^e_t − r(t)): the expert's current residual on the future reference joint targets.
+- r = `ref_joint_pos_action_policy`, the expert's residual base, in action units.
+- The expert itself cannot run inside the model: its observations need reference-relative body poses and applied
+  torque.
+
+**MPPI, following SimDist's `mppi.py`:**
+- elites by top-k;
+- weights exp(temperature · (R − R_max));
+- mean / std from the weighted elites; std clipped at min_std;
+- noised-base samples = nominal chunk + N(0, base_act_std);
+- the mean is warm-started from the previous step's mean, shifted by delay = 1;
+- the freed tail, and the mean when the shield first activates, = the nominal chunk;
+- std is reset to init_std every control step, as in SimDist.
+
+SimDist's code does `jnp.roll(prev_mean, shift=1)` and then zeroes `[shift:]`, so in effect its mean restarts at
+about 0 every step. Here a 0 action would mean "default pose", so a proper one-step shift is used instead.
+
+**Discount:**
+- Method 2 uses SimDist's discounted sum: Σ_k γ^k d̂_k + γ^H V.
+- Method 1's min-score is undiscounted. It is a reach-avoid min, so there is nothing to discount.
+
+**λ_dev = 0.1.** The safety score lies in [−1, 1], and D ≈ 0.25 for 0.5-std noise. So the penalty (≈ 0.025) only
+breaks ties.
+
+**Retrained heads** (`scripts/safety_methods/train_model_heads.py` → `outputs/safety_methods/incl57.0_sp0.25/model_heads/v1/heads.pt`):
+- Same dataset and same 90 / 10 env-column split (seed 0) as the dynamics model.
+- Input = state-history features at state s_i: s_{i−4..i}, the actions a_{i−5..i−1} that led there, and the ladder
+  context. They use the dynamics model's normalization, so they can be computed on predicted rollouts. The action at
+  s_i itself is not an input, because the terminal state of a plan has none.
+- Architecture: MLP [512, 512], LayerNorm + SiLU. 30k steps × 4096, AdamW 1e-3, cosine schedule. Targets of the damage
+  heads are scaled by their std.
+
+The three heads:
+- **V_MC:** MSE on the MC label max_{k ≥ t} ℓ(s_k), within segments split at pushes and episode ends, exactly as
+  `train_values.py` sv. Batches are class-balanced.
+- **d̂:** "damage at a state" = the damage penalty of the step into that state (reward units, × step_dt). So
+  Σ_{k=1..K} γ^{k−1} d̂(ŝ_{t+k}) covers the steps t … t+K−1, and V_dmg(ŝ_{t+K}) covers everything after.
+  Uniform batches.
+- **V_dmg:** MSE on Σ_{k ≥ t} γ^{k−t} d_k up to the episode end. States whose episode is still running at the end of
+  the recording, with fewer than 300 steps left, are dropped (γ^300 ≈ 0.05).
+
+**Threshold calibration (decision 5):**
+- "Unperturbed climb" windows are val-column frames t that meet all of these:
+  - no push in [t − 100, t + K];
+  - no ground contact from the episode start up to t + K;
+  - the episode runs at least to t + K.
+- 40k such windows are used. On each, the expert chunk is built from the recorded action and the recorded future
+  `ref_joint_pos_` obs, then rolled out.
+- The threshold is the 98th percentile of the chunk's predicted cost.
+- The same windows give the margin shield's false-fire rate on unperturbed climbs, for information. That rate is not
+  calibrated (decision 1 fixes the margin shield's trigger at 0).
+
+**Sanity checks:**
+- The FK margin of the recorded states is compared with the recorded margin.
+- The retrained V_MC is compared with the original `value_sv.pt` on the val split.
+- In the sim, the future-ref chunk at k = 0 is checked against the `ref_joint_pos_` obs.
+- In the sim, the shield's history starts at clip t = 0 and is ready at t = 5. The shield never acts before step 5.
+
+**Eval protocol**, unchanged from `scripts/safety_methods/eval_methods.sh`:
+- 100 episodes per method per env;
+- episodes start at clip t = 0;
+- episodes end 1 s after the first ground contact, or at the clip end (709 steps);
+- the expert is deterministic.
+
+The shielded methods are extra entries in `eval_methods.py`'s method list, so `summarize_eval.py` (all the stats,
+progress, tracking) and `viser_eval.py` work unchanged. `switched` = the shield is acting at that step.
+
+**Hardware:** heads are trained on the 3080 (CUDA 1); rollouts on the 3090 Ti (CUDA 0).
+
+## SimDist quadruped MPPI parameters used (config/control/mppi.yaml)
+
+| param | SimDist | here |
+|---|---|---|
+| horizon H | 25 | 25 (50 Hz, 0.5 s) |
+| num_samples | 450 | 450 |
+| mixture_coef (noised base trajs) | 0.05 (22) | 0.05 (22) |
+| iterations | 8 | 8 |
+| num_elites | 64 | 64 |
+| temperature | 0.25 | 0.25 |
+| init_std | 2.0 | **0.5** (decision 4) |
+| min_std | 0.05 | 0.05 |
+| base_act_std | 0.05 | 0.05 |
+| momentum | 0.0 | 0.0 |
+| discount | 0.99 | 0.99 |
+| delay | 1 | 1 |
+
+## Results
+
+(filled in when the runs finish)
