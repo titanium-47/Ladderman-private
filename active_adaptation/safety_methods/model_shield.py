@@ -51,19 +51,47 @@ def axis_angle_mat(axis: torch.Tensor, ang: torch.Tensor) -> torch.Tensor:
         z * x * C - y * s, z * y * C + x * s, c + z * z * C], -1).reshape(ang.shape + (3, 3))
 
 
+class _Joint:
+    def __init__(self, name, type, parent, child, origin, axis):
+        self.name, self.type, self.parent, self.child, self.origin, self.axis = name, type, parent, child, origin, axis
+
+
+def _rpy_mat(r, p, y):
+    """URDF fixed-axis roll / pitch / yaw: R = Rz(y) Ry(p) Rx(r)."""
+    cr, sr, cp, sp, cy, sy = np.cos(r), np.sin(r), np.cos(p), np.sin(p), np.cos(y), np.sin(y)
+    return np.array([[cy * cp, cy * sp * sr - sy * cr, cy * sp * cr + sy * sr],
+                     [sy * cp, sy * sp * sr + cy * cr, sy * sp * cr - cy * sr],
+                     [-sp, cp * sr, cp * cr]])
+
+
+def _parse_urdf_joints(path):
+    """Joints of a URDF (stdlib XML; no yourdfpy on the cluster env): name, type, parent, child, 4x4 origin, axis."""
+    import xml.etree.ElementTree as ET
+    out = []
+    for j in ET.parse(path).getroot().findall("joint"):
+        o = j.find("origin")
+        xyz = np.array([float(v) for v in (o.get("xyz", "0 0 0") if o is not None else "0 0 0").split()])
+        rpy = np.array([float(v) for v in (o.get("rpy", "0 0 0") if o is not None else "0 0 0").split()])
+        T = np.eye(4)
+        T[:3, :3], T[:3, 3] = _rpy_mat(*rpy), xyz
+        ax = j.find("axis")
+        axis = np.array([float(v) for v in (ax.get("xyz") if ax is not None else "1 0 0").split()])
+        out.append(_Joint(j.get("name"), j.get("type"), j.find("parent").get("link"), j.find("child").get("link"),
+                          T, axis))
+    return out
+
+
 class TorchFK:
     """Link origins of the G1 (the bodies Isaac keeps with merge_fixed_joints=True: the root + every child of a
     revolute joint) from root pose + joint positions."""
 
     def __init__(self, joint_names: Sequence[str], device, urdf_path: str = URDF,
                  exclude: Optional[str] = r".*ankle_.*_link", contact_height: float = 0.12):
-        import yourdfpy
-        u = yourdfpy.URDF.load(urdf_path, load_meshes=False, build_scene_graph=False, load_collision_meshes=False,
-                               build_collision_scene_graph=False)
-        joints = [j for j in u.robot.joints if j.type in ("revolute", "continuous", "prismatic")]
+        joints_all = _parse_urdf_joints(urdf_path)
+        joints = [j for j in joints_all if j.type in ("revolute", "continuous", "prismatic")]
         assert all(j.type != "prismatic" for j in joints)
-        children = {j.parent for j in u.robot.joints} | {j.child for j in u.robot.joints}
-        roots = children - {j.child for j in u.robot.joints}
+        children = {j.parent for j in joints_all} | {j.child for j in joints_all}
+        roots = children - {j.child for j in joints_all}
         assert len(roots) == 1, roots
         self.root = roots.pop()
         # topological order from the root over revolute joints (fixed links are not Isaac bodies)
