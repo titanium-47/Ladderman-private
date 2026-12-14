@@ -448,3 +448,45 @@ FK margin = recorded margin on 100% of 100k val frames.
 - **Switch timing.** In safety_training every alarm fired at 4.02 s, right after the first push.
 - **Not a result yet.** Six episodes are only a wiring check. The full 5-env, 100-episode eval is still to run:
   `scripts/safety_methods/eval_methods.sh`-style, with `methods=[expert,expert_sv_m4,expert_sv_mppi_m4]`.
+
+---
+
+# Online finetuning, SimDist style (request 2026-12-14)
+
+**Request:**
+- Run SimDist-style online finetuning, updating only the dynamics model, on safety_training and the three eval envs.
+- Adapt the Q-learning finetuning process (`docs/online_finetune_m4.md`, branch `online-finetune`) and make the plots
+  comparable to it.
+- Run on the user's allocations: weirdlab A40 nodes g3071 and g3045, plus gpunode (L40S).
+- Results wanted within an hour.
+
+## Protocol
+The same as the Q-learning run except where noted:
+- **Rollouts** start at t = 0 of the clip, in eval mode, with the expert's DR and the env's perturbation. The expert
+  acts until the `value_sv` alarm (the `expert_sv_m4` rule). After that, **MPPI on M4** acts with the current dynamics
+  model, the frozen `heads.pt` (v_mc + bc) and the SimDist quadruped params (init_std 0.5, λ_dev 0.1). A rollout ends
+  at the first ground contact or at the clip end.
+- **Updates** (`scripts/safety_methods/finetune_dyn_online.py`):
+  - Only the dynamics model `dyn_k25` is updated (SimDist Eq. 3), with AdamW at lr 1e-4.
+  - Each update is a batch of 256 windows, from the online buffer only. Windows start at planner steps; their history
+    includes the expert frames before the switch.
+  - The loss is the same 25-step open-loop loss as the pretraining, with push steps and rollout ends masked out.
+  - utd 0.25, i.e. 0.25 gradient steps per new planner transition.
+- **Batching (the one deviation, for wall-clock time):** 10 robots run one rollout each per batch, and the updates run
+  after every batch of 10 rollouts. The Q-learning run updated after every rollout. One MPPI rollout takes about 70 s
+  of sim, so 200 one-robot rollouts would take 4–5 h.
+- **Checkpoints** at 50, 100 and 200 rollouts (`ft_ep<k>.pt`, the dynamics.pt format).
+- **Evals:** 100 episodes of `expert_sv_mppi_m4`, seed 0, on the same env, for the pretrained model (ep0) and for
+  each checkpoint. Each eval starts as soon as its checkpoint exists (`finetune_dyn_online.sh`).
+- **Plots:** `scripts/safety_methods/summarize_finetune_simdist.py` has the same stats and layout as
+  `summarize_finetune.py`. It draws the SimDist series and the Q-learning ls1000 / ls250 series on the same axes, with
+  each series' own k = 0 baseline: the pretrained-dynamics MPPI for SimDist, the original M4 for Q-learning.
+- **Output:** `persist/outputs/safety_eval/dyn_online_incl57.0_sp0.25/<env>/{eval_ep0, simdist/}`.
+
+## Timing
+- With 10 robots, one batch takes about 11 min: 680 s of sim (the GPUs are shared with the 100-episode evals) plus
+  45 s of updates.
+- So 200 rollouts take about 3.5 h, not the hour asked for. The planner's full SimDist parameters (8 iterations ×
+  472 samples × 25 steps per control step) dominate.
+- A cheaper planner (fewer iterations and samples) would be about 5× faster, but would no longer be the deployment
+  controller.
