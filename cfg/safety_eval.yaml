@@ -1,0 +1,40 @@
+# scripts/safety_methods/eval_methods.py: the safety methods on one eval env, `episodes` episodes per method.
+defaults:
+  - record
+  - _self_
+
+hydra:
+  run:
+    dir: ${out_dir}/hydra/${now:%Y-%m-%d_%H-%M-%S}
+
+expert_dir: outputs/teachers/paper12/incl57.0_sp0.25
+eval_env: safety_training       # cfg/task/eval/<name>.yaml
+out_dir: ???                    # <out_dir>/rollouts.npz
+episodes: 100                   # per method; the env runs episodes * len(methods) envs in parallel, one episode each
+seed: 0
+# m1 / m2: PPO fine-tunes of the expert (train_ppo.py); m4: HJ SAC safety policy (train_sac.py method=m4);
+# expert_<value>_m4: the expert until the supervised value goes from safe (V <= 0) to unsafe (V > 0), then m4
+methods: [m1, m2, m4, expert_sv_m4, expert_lambda_m4]
+m1_checkpoint: null             # required by m1 / m2 / m4 (and expert_*_m4)
+m2_checkpoint: null
+m4_checkpoint: null              # latest_{a,b}.pt / snapshot_*.pt / final.pt of train_sac.py
+values_dir: ???                 # value_sv.pt + value_lambda.pt of train_values.py
+# shield_* methods (model-based shield, simdist.md): dynamics model (train_dynamics.py), heads (train_model_heads.py)
+shield:
+  dynamics: null
+  heads: null
+  ladder_context: initial       # initial: the ladder as at the episode start; current: the ladder now
+  dmg_threshold: null           # null: the calibrated heads.pt thresholds.dmg
+  mppi: {}                      # overrides of model_shield.MPPIShield.DEFAULTS (SimDist quadruped params, init_std 0.5)
+# expert_sv_mppi_m4 (simdist.md "M4 SimDist model"): full-control MPPI on M4 after the value_sv alarm; dynamics model
+# (train_dynamics_m4.py) and heads (train_m4_heads.py: v_mc + bc) trained on the M4 SimDist dataset
+mppi_m4:
+  dynamics: null
+  heads: null
+  mppi: {}                      # overrides of MPPIShield.DEFAULTS (lam_dev = the weight of the deviation from the bc chunk)
+record_plan: false              # expert_sv_mppi_m4: keep the planner's predicted trajectories (plan_pose / bc_pose) for viser
+# every env ends its episodes like safety_training: 1 s after the first ground contact (ground_contact_timeout),
+# with the expert's tracking terminations off; the clip end truncates
+safety_termination: true
+task:
+  num_envs: 500                 # overwritten: episodes * len(methods)

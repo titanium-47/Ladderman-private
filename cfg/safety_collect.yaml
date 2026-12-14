@@ -1,0 +1,24 @@
+# scripts/safety_methods/collect_dataset.py: the expert dataset of safety methods M3 / M4 (safety_training env).
+defaults:
+  - record
+  - _self_
+
+hydra:
+  run:
+    dir: ${out_dir}/hydra/${now:%Y-%m-%d_%H-%M-%S}
+
+expert_dir: outputs/teachers/paper12/incl57.0_sp0.25
+eval_env: safety_training
+out_dir: ???
+steps: 1000
+seed: 0
+task:
+  num_envs: 2048
+
+wandb:
+  project: ladderman
+  entity: null
+  group: safety_methods
+  mode: online
+  name: null
+  tags: [safety_methods]

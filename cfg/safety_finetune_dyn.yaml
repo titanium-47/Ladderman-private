@@ -1,0 +1,39 @@
+# scripts/safety_methods/finetune_dyn_online.py: SimDist-style online finetuning of the M4 dynamics model (only f_theta)
+# for expert -> MPPI on M4 at the MC alarm; the counterpart of cfg/safety_finetune.yaml (SAC on M4).
+defaults:
+  - record
+  - _self_
+
+hydra:
+  run:
+    dir: ${out_dir}/hydra/${now:%Y-%m-%d_%H-%M-%S}
+
+expert_dir: outputs/teachers/paper12/incl57.0_sp0.25
+eval_env: rung_removal          # cfg/task/eval/<name>.yaml
+values_dir: ???                 # value_sv.pt (the alarm)
+out_dir: ???                    # ft_ep<k>.pt, episodes.npz, wandb_id.txt
+seed: 1                         # the evals (eval_methods.py) use seed 0
+episodes: 200                   # rollouts, counted whether or not the alarm fires
+robots: 10                      # rollouts per batch (parallel robots); updates after every batch
+save_at: [50, 100, 200]
+mppi_m4:
+  dynamics: ???                 # m4_simdist/v1/dyn_k25/dynamics.pt (the model that is finetuned)
+  heads: ???                    # m4_simdist/v1/heads.pt (frozen: v_mc, bc)
+  mppi: {}                      # MPPIShield.DEFAULTS overrides (SimDist quadruped params, init_std 0.5, lam_dev 0.1)
+finetune:
+  lr: 1.0e-4                    # AdamW (pretraining: 3e-4 cosine)
+  weight_decay: 0.0
+  batch_size: 256               # windows
+  horizon: 25                   # K of the multi-step loss (as dyn_k25)
+  utd: 0.25                     # gradient steps per new planner transition, after each batch
+  learning_starts: 0            # planner transitions before the first update
+task:
+  num_envs: 10                  # overwritten: robots
+
+wandb:
+  project: ladderman
+  entity: null
+  group: dyn_online
+  mode: online
+  name: null                    # dyn_online_<eval_env>
+  tags: [safety_methods, dyn_online, simdist]
