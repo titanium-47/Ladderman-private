@@ -13,8 +13,9 @@ out_dir: ???                    # <out_dir>/rollouts.npz
 episodes: 100                   # per method; the env runs episodes * len(methods) envs in parallel, one episode each
 seed: 0
 # m1 / m2: PPO fine-tunes of the expert (train_ppo.py); m4: HJ SAC safety policy (train_sac.py method=m4);
-# expert_<value>_m4: the expert until the supervised value goes from safe (V <= 0) to unsafe (V > 0), then m4
-methods: [m1, m2, m4, expert_sv_m4, expert_lambda_m4]
+# expert_<value>_<target>: the expert until the supervised value goes from safe (V <= 0) to unsafe (V > 0), then the
+# target (m4, m1, m2) for the rest of the episode; expert: the expert alone (reference)
+methods: [m1, m2, m4, expert_sv_m4, expert_lambda_m4, expert_sv_m1, expert_sv_m2, expert]
 m1_checkpoint: ???
 m2_checkpoint: ???
 m4_checkpoint: ???              # latest_{a,b}.pt / snapshot_*.pt / final.pt of train_sac.py

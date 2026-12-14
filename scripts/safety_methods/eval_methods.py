@@ -11,6 +11,7 @@ Methods (cfg.methods; env n runs method n // episodes):
     expert_sv_m4       the expert (deterministic) until the Monte-Carlo supervised value goes from safe (V <= 0) to
                        unsafe (V > 0), then m4 for the rest of the episode
     expert_lambda_m4   the same with the lambda-reachability value
+    expert_sv_m1/_m2   the expert, then m1 / m2 from the MC value's alarm
     expert             (optional) the expert alone
 
 With safety_termination=false the expert's own terminations end the episodes instead (eval_env=nominal +
@@ -28,7 +29,7 @@ Recorded per frame t of env n (frame t = state s_t before the action of step t; 
     damage_terms     [3] contact / joint reaction / joint torque, same units
     reward           [G] every reward group of step t -> t+1 (meta reward_groups: the expert's tracking / loco / feet /
                      debug + damage), as the env computes it (x step_dt)
-    switched         methods expert_*_m4: m4 is acting at frame t
+    switched         methods expert_*_<target>: <target> is acting at frame t
     robot_torso_pos, ref_torso_pos   torso_link of the robot / reference (env frame; the reference on every frame)
     + robot / reference / ladder poses for the viewer (scripts/safety_methods/viser_eval.py)
 Per episode: length (steps), fell (ground_contact_margin > 0 at some state s_1..s_length), fall_step (first such
@@ -56,7 +57,9 @@ import active_adaptation  # noqa: E402,F401
 from scripts.safety_methods.common import abspath, add_damage_group, add_margin_obs, expert_task_cfg  # noqa: E402
 
 ACTOR_GROUPS = ["command", "policy", "object", "priv"]
-SWITCH_METHODS = {"expert_sv_m4": "sv", "expert_lambda_m4": "lambda"}
+# expert_<value>_<target>: the expert until <value> goes from safe to unsafe, then <target> for the rest of the episode
+SWITCH_METHODS = {"expert_sv_m4": ("sv", "m4"), "expert_lambda_m4": ("lambda", "m4"),
+                  "expert_sv_m1": ("sv", "m1"), "expert_sv_m2": ("sv", "m2")}
 KNOWN = ("expert", "m1", "m2", "m4", *SWITCH_METHODS)
 
 
@@ -126,8 +129,9 @@ def main(cfg):
     acts = {}
     expert = policy.get_rollout_policy("eval")
     acts["expert"] = lambda td: expert(td.clone(False))["action"]
+    targets = {SWITCH_METHODS[m][1] for m in methods if m in SWITCH_METHODS}
     for k in ("m1", "m2"):
-        if k not in methods:
+        if k not in methods and k not in targets:
             continue
         sd = torch.load(ckpt[k], map_location=dev, weights_only=False)["policy"]
         enc, actor = copy.deepcopy(policy.encoder_priv), copy.deepcopy(policy.actor)
@@ -136,7 +140,7 @@ def main(cfg):
         pol = Seq(enc, actor, selected_out_keys=out_keys + list(policy.dist_keys))
         acts[k] = (lambda p: (lambda td: p(td.clone(False))["action"]))(pol)
         print(f"[eval] {k}: {ckpt[k]}", flush=True)
-    need_m4 = any(m == "m4" or m in SWITCH_METHODS for m in methods)
+    need_m4 = "m4" in methods or "m4" in targets
     layout = ObsLayout.from_env(base, ACTOR_GROUPS)
     if need_m4:
         sd = torch.load(ckpt["m4"], map_location="cpu", weights_only=False)
@@ -166,9 +170,11 @@ def main(cfg):
     method_id = torch.arange(N, device=dev) // E
     sel = {m: method_id == i for i, m in enumerate(methods)}
     switch_v = torch.full((N,), -1, dtype=torch.long, device=dev)       # index into ("sv", "lambda") or -1
-    for m, v in SWITCH_METHODS.items():
+    switch_to = {}                                                       # target policy -> [N] envs that switch to it
+    for m, (v, tgt) in SWITCH_METHODS.items():
         if m in methods:
             switch_v[sel[m]] = ("sv", "lambda").index(v)
+            switch_to[tgt] = switch_to.get(tgt, torch.zeros(N, dtype=torch.bool, device=dev)) | sel[m]
 
     event = getattr(base, "eval_event", None)
     slip_ladder = getattr(base, "ladder_slippery", None)
@@ -202,14 +208,15 @@ def main(cfg):
                 switched |= flip
                 armed |= (switch_v >= 0) & (v <= 0)
             action = torch.zeros(N, am.action_dim, device=dev)
+            use = {}                                                     # policy -> [N] envs it acts for now
             for m in methods:
                 own = "expert" if m in SWITCH_METHODS else m
-                if sel[m].any():
-                    a = acts[own](td)
-                    action[sel[m]] = a[sel[m]]
-            if need_m4 and switched.any():
-                a = acts["m4"](td)
-                action[switched] = a[switched]
+                use[own] = use.get(own, torch.zeros(N, dtype=torch.bool, device=dev)) | (sel[m] & ~switched)
+            for tgt, envs_ in switch_to.items():
+                use[tgt] = use.get(tgt, torch.zeros(N, dtype=torch.bool, device=dev)) | (envs_ & switched)
+            for k, msk in use.items():                                   # each policy runs once per step
+                if msk.any():
+                    action[msk] = acts[k](td)[msk]
             # state s_t
             ref = cmd.current_ref_motion
             root = cmd.root_body_idx_motion

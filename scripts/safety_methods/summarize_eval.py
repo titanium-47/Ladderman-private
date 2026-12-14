@@ -9,7 +9,7 @@ Per env and method, over its episodes:
     mean_damage     mean over the episode's steps of the per-step damage penalty, mean over episodes
 (damage = the standard damage penalty M1 was trained with, reward units: term sum x step_dt, per step). Error bars are
 standard errors over episodes. Also stored (not plotted): the damage statistics over falling / non-falling episodes,
-the time to fall after the perturbation, and how often / when expert_*_m4 switched to m4.
+the time to fall after the perturbation, and how often / when the expert_* methods switched.
 Writes <root>/stats.npz (every statistic [env, method] + the per-episode values), <root>/results.md and
 <root>/plots/<stat>__<env>.png (4 statistics x the envs), plus <root>/plots/overview.png.
 With the expert-alone method: when the MC / lambda values first go from safe to unsafe on its episodes (lead before
@@ -32,12 +32,13 @@ ENVS = ["safety_training", "rung_removal", "shaky_rungs", "ladder_friction_drop"
 ENV_TITLES = {"safety_training": "safety training (pushes)", "rung_removal": "rung removal",
               "shaky_rungs": "shaky rungs", "ladder_friction_drop": "ladder friction drop"}
 LABELS = {"m1": "M1\ndamage PPO", "m2": "M2\nDOHJ-mix PPO", "m4": "M4\nHJ SAC", "expert_sv_m4": "expert → M4\n(MC value)",
-          "expert_lambda_m4": "expert → M4\n(λ-reach value)", "expert": "expert\n(reference)"}
-SHORT = {"m1": "M1", "m2": "M2", "m4": "M4", "expert_sv_m4": "exp→M4\nMC", "expert_lambda_m4": "exp→M4\nλ",
+          "expert_lambda_m4": "expert → M4\n(λ-reach value)", "expert_sv_m1": "expert → M1\n(MC value)",
+          "expert_sv_m2": "expert → M2\n(MC value)", "expert": "expert\n(reference)"}
+SHORT = {"m1": "M1", "m2": "M2", "m4": "M4", "expert_sv_m4": "exp→M4\nMC", "expert_lambda_m4": "exp→M4\nλ", "expert_sv_m1": "exp→M1\nMC", "expert_sv_m2": "exp→M2\nMC",
          "expert": "expert"}
 # categorical slots 1-5 of the dataviz reference palette in fixed order; the reference baseline in neutral grey
 COLORS = {"m1": "#257de0", "m2": "#f47230", "m4": "#00b894", "expert_sv_m4": "#f2a600", "expert_lambda_m4": "#ee7fac",
-          "expert": "#9a9a9a"}
+          "expert_sv_m1": "#008a17", "expert_sv_m2": "#6a4ce2", "expert": "#9a9a9a"}
 STATS = {
     "fall_rate": ("fall rate (%)", "episodes with a ground contact (ground_contact_margin > 0)"),
     "time_to_fall": ("time to fall (s)", "episode start → first ground contact, episodes that fell"),
@@ -165,14 +166,14 @@ def plot(root, rows, methods, envs):
 
     for e in envs:
         for k in STATS:
-            fig, ax = plt.subplots(figsize=(7.2, 4.0), dpi=150)
+            fig, ax = plt.subplots(figsize=(9.6, 4.2), dpi=150)
             bars(ax, e, k)
             fig.tight_layout()
             p = os.path.join(pdir, f"{k}__{e}.png")
             fig.savefig(p)
             plt.close(fig)
             paths.append(p)
-    fig, axs = plt.subplots(len(STATS), len(envs), figsize=(5.2 * len(envs), 3.4 * len(STATS)), dpi=110, squeeze=False)
+    fig, axs = plt.subplots(len(STATS), len(envs), figsize=(6.4 * len(envs), 3.4 * len(STATS)), dpi=110, squeeze=False)
     for j, e in enumerate(envs):
         for i, k in enumerate(STATS):
             bars(axs[i, j], e, k, title=False, labels=SHORT)
@@ -197,7 +198,7 @@ def markdown(root, rows, methods, envs, raw):
                   "|---|---|---|---|---|---|---|---|---|---|"]
         for m in methods:
             r = rows[(e, m)]
-            sw = "-" if m not in ("expert_sv_m4", "expert_lambda_m4") else f"{r['switch_rate'][0]:.0f} ({r['switch_before_event_rate'][0]:.0f})"
+            sw = "-" if not m.startswith("expert_") else f"{r['switch_rate'][0]:.0f} ({r['switch_before_event_rate'][0]:.0f})"
             lines.append(f"| {m} | {f(r['fall_rate'], '{:.0f}')} | {f(r['time_to_fall'])} (n={r['n_fell']}) | "
                          f"{f(r['max_damage'])} | {f(r['mean_damage'], '{:.3f}')} | {f(r['max_damage_fell'])} | "
                          f"{f(r['mean_damage_fell'], '{:.3f}')} | {r['fell_before_event_rate'][0]:.0f} | {sw} | "
@@ -394,7 +395,7 @@ def plot_tracking(root, rows, methods, envs):
     paths = []
     n = len(rows[(envs[0], methods[0])]["episode_total"])
     for e in envs:
-        fig, ax = plt.subplots(figsize=(7.2, 4.0), dpi=150)
+        fig, ax = plt.subplots(figsize=(9.6, 4.2), dpi=150)
         bars(ax, e, "total", "total tracking reward per episode")
         ax.set_title(f"{TRACK_ENVS.get(e, e)}\ntotal tracking reward (sum of the `tracking` group, x dt; mean episode "
                      f"length in brackets; n = {n} / method, ± s.e.)", fontsize=9)
@@ -403,7 +404,7 @@ def plot_tracking(root, rows, methods, envs):
         fig.savefig(p)
         plt.close(fig)
         paths.append(p)
-    fig, axs = plt.subplots(2, len(envs), figsize=(6.4 * len(envs), 7.4), dpi=110, squeeze=False)
+    fig, axs = plt.subplots(2, len(envs), figsize=(8.0 * len(envs), 7.4), dpi=110, squeeze=False)
     for j, e in enumerate(envs):
         bars(axs[0, j], e, "total", "total tracking reward / episode", SHORT)
         bars(axs[1, j], e, "per_step", "tracking reward per step", SHORT)
@@ -513,7 +514,7 @@ def plot_progress(root, rows, methods, envs):
     n = len(rows[(envs[0], methods[0])]["episode_progress"])
     for e in envs:
         for key, (ylab, sub) in PROGRESS_STATS.items():
-            fig, ax = plt.subplots(figsize=(7.2, 4.0), dpi=150)
+            fig, ax = plt.subplots(figsize=(9.6, 4.2), dpi=150)
             bars(ax, e, key)
             ax.set_title(f"{TRACK_ENVS.get(e, e)}: {ylab}\n{sub} (n = {n} / method, ± s.e.)", fontsize=9)
             fig.tight_layout()
@@ -521,7 +522,7 @@ def plot_progress(root, rows, methods, envs):
             fig.savefig(p)
             plt.close(fig)
             paths.append(p)
-    fig, axs = plt.subplots(len(PROGRESS_STATS), len(envs), figsize=(6.4 * len(envs), 3.5 * len(PROGRESS_STATS)), dpi=110,
+    fig, axs = plt.subplots(len(PROGRESS_STATS), len(envs), figsize=(8.0 * len(envs), 3.5 * len(PROGRESS_STATS)), dpi=110,
                             squeeze=False)
     for j, e in enumerate(envs):
         for i, key in enumerate(PROGRESS_STATS):

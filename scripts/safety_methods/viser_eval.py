@@ -4,7 +4,7 @@
 
 Pick the env, the method and the episode. Per frame: ground_contact_margin (+1 = a non-foot link on the ground), the
 lambda-reachability and Monte-Carlo supervised values (> 0 = predicts a fall for the expert, trained offline on the
-expert dataset), the damage penalty of the step and its terms, and which policy is acting (expert_*_m4 switch to M4
+expert dataset), the damage penalty of the step and its terms, and which policy is acting (expert_* switch to M4 / M1 / M2
 when their value goes from <= 0 to > 0). Plots of the whole episode below. Needs only viser + yourdfpy.
 """
 from __future__ import annotations
@@ -31,6 +31,7 @@ from scripts.viser_teachers import (  # noqa: E402
 ENVS = ["safety_training", "rung_removal", "shaky_rungs", "ladder_friction_drop"]
 NAMES = {"m1": "M1 (damage PPO)", "m2": "M2 (DOHJ-mix PPO)", "m4": "M4 (HJ SAC)",
          "expert_sv_m4": "expert -> M4 at MC value alarm", "expert_lambda_m4": "expert -> M4 at lambda value alarm",
+         "expert_sv_m1": "expert -> M1 at MC value alarm", "expert_sv_m2": "expert -> M2 at MC value alarm",
          "expert": "expert (reference)"}
 GREEN, ORANGE, RED, BLUE = (40, 180, 80), (245, 150, 30), (220, 40, 40), (40, 110, 230)
 TERMS = ["contact", "joint reaction", "joint torque"]
@@ -59,7 +60,7 @@ class EnvData:
         k = n % self.E
         tag = f"FELL @ {a['fall_step'][n] * dt:.1f}s" if a["fell"][n] else "no fall"
         if a["switch_step"][n] >= 0:
-            tag += f" | -> M4 @ {a['switch_step'][n] * dt:.1f}s"
+            tag += f" | -> switch @ {a['switch_step'][n] * dt:.1f}s"
         if a["event_step"][n] >= 0:
             tag += f" | {self.event} @ {a['event_step'][n] * dt:.1f}s"
         return f"{k:02d}: {tag} | max dmg {np.nanmax(a['damage'][n]):.1f}"
@@ -74,7 +75,7 @@ class EnvData:
               f"mean damage {np.nanmean(a['damage'][s], 1).mean():.3f} per step")
         if m.startswith("expert_"):
             sw = a["switch_step"][s] >= 0
-            md += f"; switched to M4 in {100 * sw.mean():.0f}%"
+            md += f"; switched to {m.split('_')[-1].upper()} in {100 * sw.mean():.0f}%"
         if self.track is not None:
             md += f"; total tracking reward {np.mean([self.track[n, a['length'][n] - 1] for n in s]):.2f}"
         if not self.meta.get("safety_termination", True):
@@ -195,7 +196,7 @@ class Viewer:
         series = [up.Series(label="t (s)"), up.Series(label="ground_contact_margin", stroke="#d62728", width=3),
                   up.Series(label="V_lambda", stroke="#ff7f0e", width=2),
                   up.Series(label="V_MC (supervised)", stroke="#1f77b4", width=2),
-                  up.Series(label="M4 acting", stroke="#2ca02c", dash=(6, 3), width=1.5),
+                  up.Series(label="safety policy acting", stroke="#2ca02c", dash=(6, 3), width=1.5),
                   up.Series(label="0", stroke="#000", dash=(4, 4), width=1)]
         kw_v = dict(data=tuple(data), series=tuple(series), scales=sc, axes=(up.Axis(), up.Axis(label="> 0 = failure")),
                     aspect=1.6)
@@ -231,7 +232,8 @@ class Viewer:
             d, a, n = self.d, self.d.a, self.n
             t = int(np.clip(self.g_t.value, 0, self.L - 1))
             sc = self.server.scene
-            on_m4 = self.m == "m4" or bool(a["switched"][n, t])
+            on_m4 = self.m == "m4" or bool(a["switched"][n, t])   # the safety policy (M4, or M1 / M2) is acting
+            target = self.m.split("_")[-1].upper() if self.m.startswith("expert_") else self.m.upper()
             margin = float(a["margin"][n, t])
             col = RED if margin > 0 else (BLUE if on_m4 else GREEN)
             root = a["robot_root_pos"][n, t]
@@ -261,7 +263,7 @@ class Viewer:
                 if "robot_torso_pos" in a:
                     sc.add_icosphere("/torso/robot", radius=0.035, color=(230, 60, 60), position=a["robot_torso_pos"][n, t])
                     sc.add_icosphere("/torso/ref", radius=0.035, color=(40, 200, 80), position=a["ref_torso_pos"][n, t])
-                sc.add_label("/status/text", f"{'M4' if on_m4 else self.m.split('_')[0].upper()}  l={margin:+.0f}  "
+                sc.add_label("/status/text", f"{target if on_m4 else self.m.split('_')[0].upper()}  l={margin:+.0f}  "
                              f"Vλ={a['v_lambda'][n, t]:+.2f}  V_MC={a['v_sv'][n, t]:+.2f}  dmg={a['damage'][n, t]:.2f}",
                              position=top + np.array([0.0, 0.0, 0.1]), anchor="bottom-center")
             ev, sw, fs = int(a["event_step"][n]), int(a["switch_step"][n]), int(a["fall_step"][n])
@@ -270,7 +272,7 @@ class Viewer:
             self.g_info.content = (
                 f"t = {t * d.dt:.2f} s / {(self.L - 1) * d.dt:.2f} s (episode end: "
                 f"{'1 s after ground contact' if a['terminated'][n] else 'clip end'})  \n"
-                f"acting: **{'M4' if on_m4 else NAMES.get(self.m, self.m).split(' ->')[0]}**  \n"
+                f"acting: **{target if on_m4 else NAMES.get(self.m, self.m).split(' ->')[0]}**  \n"
                 f"ground_contact_margin **{margin:+.0f}**, V_lambda **{a['v_lambda'][n, t]:+.3f}**, "
                 f"V_MC **{a['v_sv'][n, t]:+.3f}**  \n"
                 f"damage **{a['damage'][n, t]:.3f}** ({dt_terms})  \n"
@@ -279,8 +281,8 @@ class Viewer:
                    if self.prog is not None else "")
                 + (f"tracking reward so far **{d.track[n, t]:.2f}** (episode total {d.track[n, self.L - 1]:.2f})  \n"
                    if d.track is not None else "") +
-                f"{d.event}: {when(ev)}; switch to M4: {when(sw)}; ground contact: {when(fs)}  \n"
-                f"sphere: green = own policy, blue = M4 acting, red = on the ground. Frame 0 is the reset frame "
+                f"{d.event}: {when(ev)}; switch: {when(sw)}; ground contact: {when(fs)}  \n"
+                f"sphere: green = own policy, blue = the switched-to safety policy (or M4) acting, red = on the ground. Frame 0 is the reset frame "
                 f"(observations not yet computed, values meaningless)."
             )
 
