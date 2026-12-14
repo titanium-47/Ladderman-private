@@ -427,3 +427,24 @@ heads). Persisted to `outputs/safety_methods/incl57.0_sp0.25/m4_simdist/v1/`.
   drift comes from BC, not the dynamics. MPPI's sampling around the BC chunk has to absorb this.
 
 FK margin = recorded margin on 100% of 100k val frames.
+
+## Deployment smoke with the real models (gpunode, 6 episodes per method, 2026-12-14)
+`expert_sv_mppi_m4` = expert → MPPI on M4 at the `value_sv` alarm, with `m4_simdist/v1/dyn_k25` + `heads.pt` and
+λ_dev 0.1.
+
+| env | method | falls | mean damage | max damage |
+|---|---|---|---|---|
+| safety_training | expert | 6/6 | 0.53 | 35.8 |
+| | expert → M4 | 1/6 | 3.01 | 18.4 |
+| | expert → MPPI on M4 | 3/6 | 2.49 | 28.6 |
+| rung_removal | expert | 6/6 | 0.69 | 13.9 |
+| | expert → M4 | 0/6 | 4.13 | 23.3 |
+| | expert → MPPI on M4 | 0/6 | 3.37 | 13.1 |
+
+- **Model fit while the planner acts.** The M4 model's 1-step joint error on the planner's own actions is
+  0.0086 rad (safety_training) and 0.0028 rad (rung_removal). The expert-only model in the shield run had
+  0.017–0.052 rad after MPPI actions, so the new model is 2–6× more accurate on planned actions. The planner's actions
+  are 0.15 / 0.05 RMS from the BC action.
+- **Switch timing.** In safety_training every alarm fired at 4.02 s, right after the first push.
+- **Not a result yet.** Six episodes are only a wiring check. The full 5-env, 100-episode eval is still to run:
+  `scripts/safety_methods/eval_methods.sh`-style, with `methods=[expert,expert_sv_m4,expert_sv_mppi_m4]`.
