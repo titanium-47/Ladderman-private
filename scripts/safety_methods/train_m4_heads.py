@@ -227,6 +227,9 @@ def main():
         clean_w = (nz_cum[(torch.arange(T) + K).clamp_max(T)] - nz_cum[:T]) == 0
         wi = ds.flat(okK & clean_w, "val")
         wi = wi[torch.randperm(len(wi), generator=gen)[:4096]]
+        if len(wi) == 0:
+            print("[m4_heads] no clean 25-step val windows for the bc check", flush=True)
+    if "bc" in a.heads and len(wi):
         bc = BCPolicy(heads, dyn)
         w = ds.gather(wi, range(-H, K + 1)).to(dev)                     # frames t-5 .. t+K
         ctx_n = dyn.norm_ctx(ds.ctx_of(wi).to(dev))

@@ -182,8 +182,9 @@ class ModelDataset:
         fi = (i[:, None] + o[None] * N).clamp(0, self.T * N - 1)
         pi = (ep[:, None] * PREFIX + (PREFIX + rel)).clamp(0, self.E * PREFIX - 1)
         assert bool((rel >= -PREFIX).all()), "offset reaches back before the expert prefix"
-        rows = self.sa[fi.reshape(-1)].reshape(*fi.shape, -1)
-        prow = self.prefix[pi.reshape(-1)].reshape(*pi.shape, -1)
+        D = self.sa.shape[-1]
+        rows = self.sa[fi.reshape(-1)].reshape(*fi.shape, D)
+        prow = self.prefix[pi.reshape(-1)].reshape(*pi.shape, D)
         return torch.where((rel < 0)[..., None], prow, rows)
 
     def ctx_of(self, i: torch.Tensor) -> torch.Tensor:
