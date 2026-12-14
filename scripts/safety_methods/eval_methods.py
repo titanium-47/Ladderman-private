@@ -20,6 +20,10 @@ Methods (cfg.methods; env n runs method n // episodes):
     shield_dmg         the same with score = -(sum_k gamma^k d_hat + gamma^K V_dmg(last)); fires when the nominal
                        chunk's cost exceeds the calibrated threshold (heads.pt thresholds.dmg)
     shield_dmg_dev     the same with the deviation penalty
+    expert_sv_mppi_m4  the expert until the MC supervised value alarm (as expert_sv_m4), then full-control MPPI on top
+                       of M4 for the rest of the episode (simdist.md "M4 SimDist model"): the dynamics model and heads
+                       trained on the M4 SimDist dataset (cfg.mppi_m4), warm start = the bc head rolled through the
+                       model, score = min(min_k -margin(s^_k), -V_M4(s^_K)) - lam_dev * mean (a - a_bc)^2
 
 With safety_termination=false the expert's own terminations end the episodes instead (eval_env=nominal +
 safety_termination=false = the expert's training env, used for the tracking reward).
@@ -66,7 +70,8 @@ from scripts.safety_methods.common import abspath, add_damage_group, add_margin_
 ACTOR_GROUPS = ["command", "policy", "object", "priv"]
 SWITCH_METHODS = {"expert_sv_m4": "sv", "expert_lambda_m4": "lambda"}
 SHIELD_METHODS = {"shield_mc": (0, False), "shield_mc_dev": (0, True), "shield_dmg": (1, False), "shield_dmg_dev": (1, True)}
-KNOWN = ("expert", "m1", "m2", "m4", *SWITCH_METHODS, *SHIELD_METHODS)
+PLANNER_METHODS = {"expert_sv_mppi_m4": "sv"}
+KNOWN = ("expert", "m1", "m2", "m4", *SWITCH_METHODS, *SHIELD_METHODS, *PLANNER_METHODS)
 
 
 def load_value(path, dev):
@@ -100,6 +105,8 @@ def main(cfg):
     ckpt = {k: abspath(cfg.get(f"{k}_checkpoint")) for k in ("m1", "m2", "m4")}
     if any(m in SHIELD_METHODS for m in methods):
         ckpt["dynamics"], ckpt["heads"] = abspath(cfg.shield.dynamics), abspath(cfg.shield.heads)
+    if any(m in PLANNER_METHODS for m in methods):
+        ckpt["m4_dynamics"], ckpt["m4_heads"] = abspath(cfg.mppi_m4.dynamics), abspath(cfg.mppi_m4.heads)
     values_dir = abspath(cfg.values_dir)
     cfg.task.num_envs = E * len(methods)
     cfg = expert_task_cfg(cfg)          # the expert's task + cfg/task/eval/<eval_env>.yaml
@@ -177,9 +184,26 @@ def main(cfg):
     method_id = torch.arange(N, device=dev) // E
     sel = {m: method_id == i for i, m in enumerate(methods)}
     switch_v = torch.full((N,), -1, dtype=torch.long, device=dev)       # index into ("sv", "lambda") or -1
-    for m, v in SWITCH_METHODS.items():
+    for m, v in {**SWITCH_METHODS, **PLANNER_METHODS}.items():
         if m in methods:
             switch_v[sel[m]] = ("sv", "lambda").index(v)
+    to_m4 = torch.zeros(N, dtype=torch.bool, device=dev)          # expert_*_m4: m4 acts after the switch
+    to_mppi = torch.zeros(N, dtype=torch.bool, device=dev)        # expert_sv_mppi_m4: the planner acts after the switch
+    for m in methods:
+        if m in SWITCH_METHODS:
+            to_m4 |= sel[m]
+        if m in PLANNER_METHODS:
+            to_mppi |= sel[m]
+
+    # ---- MPPI on M4 after the alarm (expert_sv_mppi_m4)
+    planner = None
+    if to_mppi.any():
+        from active_adaptation.safety_methods.model_shield import Dynamics as _Dyn, MPPIPlanner, StateHeads as _Heads, TorchFK as _FK
+        p_dyn = _Dyn(ckpt["m4_dynamics"], dev)
+        p_heads = _Heads(ckpt["m4_heads"], dev)
+        planner = MPPIPlanner(p_dyn, p_heads, _FK(robot.joint_names, dev), N, dev,
+                              OmegaConf.to_container(cfg.mppi_m4.mppi), seed=int(cfg.seed) + 1)
+        print(f"[eval] mppi_m4: dynamics {ckpt['m4_dynamics']}, heads {ckpt['m4_heads']}, mppi {planner.c}", flush=True)
 
     # ---- model-based shield (shield_* methods)
     shield = None
@@ -227,8 +251,9 @@ def main(cfg):
     keys_f = ["robot_root_pos", "robot_root_quat", "robot_joint_pos", "ref_root_pos", "ref_root_quat", "ref_joint_pos",
               "ladder_pos", "ladder_quat", "margin", "v_sv", "v_lambda", "damage", "damage_terms", "reward",
               "robot_torso_pos", "ref_torso_pos"]
-    if shield is not None:
+    if shield is not None or planner is not None:
         keys_f += ["shield_nominal", "shield_pred_err", "action_dev"]
+    p_pred_next = None
     buf = {k: [] for k in keys_f + ["ladder_slippery", "switched", "valid"]}
     alive = torch.ones(N, dtype=torch.bool, device=dev)
     length = torch.zeros(N, dtype=torch.long, device=dev)
@@ -256,13 +281,13 @@ def main(cfg):
                 armed |= (switch_v >= 0) & (v <= 0)
             action = torch.zeros(N, am.action_dim, device=dev)
             for m in methods:
-                own = "expert" if (m in SWITCH_METHODS or m in SHIELD_METHODS) else m
+                own = "expert" if (m in SWITCH_METHODS or m in SHIELD_METHODS or m in PLANNER_METHODS) else m
                 if sel[m].any():
                     a = acts[own](td)
                     action[sel[m]] = a[sel[m]]
-            if need_m4 and switched.any():
+            if need_m4 and (switched & to_m4).any():
                 a = acts["m4"](td)
-                action[switched] = a[switched]
+                action[switched & to_m4] = a[switched & to_m4]
             # state s_t
             ref = cmd.current_ref_motion
             root = cmd.root_body_idx_motion
@@ -272,14 +297,46 @@ def main(cfg):
                 slippery = base.ladder_render_slippery.clone()
                 sp, sq = ladder_pose_physx(slip_ladder, N)
                 lp[slippery], lq[slippery] = sp[slippery], sq[slippery]
-            if shield is not None:
+            if shield is not None or planner is not None:
                 rq = robot.data.root_link_quat_w
+                s_now = torch.cat([robot.data.root_link_pos_w - origins, torch.where(rq[:, :1] < 0, -rq, rq),
+                                   robot.data.root_com_lin_vel_w, robot.data.root_com_ang_vel_w,
+                                   robot.data.joint_pos, robot.data.joint_vel], -1)
+                ctx_now = torch.cat([(lp - origins[:, None]).flatten(1), lq.flatten(1)], -1)
+                if ctx0 is None:
+                    ctx0 = ctx_now.clone()
+                ctx_use = ctx0 if cfg.shield.ladder_context == "initial" else ctx_now
+                pred_err = torch.full((N, 2), float("nan"), device=dev)
+                action_dev = torch.full((N,), float("nan"), device=dev)
+                acting = torch.zeros(N, dtype=torch.bool, device=dev)
+                shield_nominal = torch.full((N,), float("nan"), device=dev)
+            if planner is not None:
+                planner.push_state(s_now)
+                if p_pred_next is not None:
+                    pm = p_pred_next[0]
+                    e = s_now[pm] - p_pred_next[1]
+                    pred_err[pm] = torch.stack([e[:, p_dyn.sl["joint_pos"]].pow(2).mean(-1).sqrt(),
+                                                e[:, p_dyn.sl["root_pos"]].norm(dim=-1)], -1)
+                pmask = to_mppi & switched & alive & planner.ready()
+                a_pl, a_bc, bc_sc = planner.plan(ctx_use, pmask)
+                action = torch.where(pmask[:, None], a_pl, action)
+                shield_nominal = torch.where(to_mppi, bc_sc, shield_nominal)
+                acting = acting | pmask
+                shield_steps += pmask.long()
+                if pmask.any():
+                    ids = pmask.nonzero().squeeze(-1)
+                    a_win = torch.cat([planner.a_prev[ids], action[ids, None]], 1)
+                    p_pred_next = (pmask, p_dyn.step(planner.s_hist[ids], a_win, p_dyn.norm_ctx(ctx_use[ids])))
+                else:
+                    p_pred_next = None
+                action_dev = torch.where(pmask, (action - a_bc).pow(2).mean(-1).sqrt(), action_dev)
+                planner.push_action(action)
+            if shield is not None:
                 s_now = torch.cat([robot.data.root_link_pos_w - origins, torch.where(rq[:, :1] < 0, -rq, rq),
                                    robot.data.root_com_lin_vel_w, robot.data.root_com_ang_vel_w,
                                    robot.data.joint_pos, robot.data.joint_vel], -1)
                 shield.push_state(s_now)
                 # 1-step model error of the previous step's executed action: joint pos RMSE (rad), root pos error (m)
-                pred_err = torch.full((N, 2), float("nan"), device=dev)
                 if pred_next is not None:
                     pm = pred_next[0]
                     e = s_now[pm] - pred_next[1]
@@ -290,20 +347,17 @@ def main(cfg):
                     ref_err.append(float((r_fut[:, 0] - td["ref_joint_pos_"]).abs().max()))
                 a_exp = action
                 nominal = r_fut + (a_exp[:, None] - r_fut[:, :1])
-                ctx = torch.cat([(lp - origins[:, None]).flatten(1), lq.flatten(1)], -1)
                 # the dataset's ladder context is (almost) constant per episode (normalization std ~1e-4 .. 3e-2): a
                 # moved / removed rung (rung_removal: z = -50) would be far out of distribution. "initial" = the ladder
                 # as at the episode start (the model sees perturbations only through the robot's states)
-                if ctx0 is None:
-                    ctx0 = ctx.clone()
-                if cfg.shield.ladder_context == "initial":
-                    ctx = ctx0
+                ctx = ctx_use
                 mask = shielded & alive & shield.ready() & (t >= dyn.H)
-                a_sh, acting, nom = shield.step(ctx, nominal, kind, lam, thresh, mask)
-                shield_nominal = nom
-                action = torch.where(acting[:, None], a_sh, action)
-                switch_step[acting & (switch_step < 0)] = t
-                shield_steps += acting.long()
+                a_sh, acting_sh, nom = shield.step(ctx, nominal, kind, lam, thresh, mask)
+                acting = acting | acting_sh
+                shield_nominal = torch.where(shielded, nom, shield_nominal)
+                action = torch.where(acting_sh[:, None], a_sh, action)
+                switch_step[acting_sh & (switch_step < 0)] = t
+                shield_steps += acting_sh.long()
                 pm = mask.clone()
                 if pm.any():
                     ids = pm.nonzero().squeeze(-1)
@@ -311,7 +365,7 @@ def main(cfg):
                     pred_next = (pm, dyn.step(shield.s_hist[ids], a_win, dyn.norm_ctx(ctx[ids])))
                 else:
                     pred_next = None
-                action_dev = torch.where(pm, (action - a_exp).pow(2).mean(-1).sqrt(), torch.nan)
+                action_dev = torch.where(pm, (action - a_exp).pow(2).mean(-1).sqrt(), action_dev)
                 shield.push_action(action)
             rec = {"robot_root_pos": robot.data.root_link_pos_w - origins, "robot_root_quat": robot.data.root_link_quat_w,
                    "robot_joint_pos": robot.data.joint_pos, "ref_root_pos": ref.body_pos_w[:, root],
@@ -322,7 +376,7 @@ def main(cfg):
                    # recorded on every frame of the clip, also after the episode end (the task-progress path)
                    "robot_torso_pos": cmd.robot_body_pos_w[:, torso_k] - origins,
                    "ref_torso_pos": cmd.ref_body_pos_w[:, torso_k] - origins}
-            if shield is not None:
+            if shield is not None or planner is not None:
                 rec["shield_nominal"] = shield_nominal
                 rec["shield_pred_err"] = pred_err
                 rec["action_dev"] = action_dev
@@ -356,10 +410,11 @@ def main(cfg):
 
     arr = {k: torch.stack(v, 1).numpy() for k, v in buf.items()}   # [N, T, ...]
     valid = arr["valid"]
-    for k in ("margin", "v_sv", "v_lambda", "damage") + (("shield_nominal", "action_dev") if shield is not None else ()):
+    has_model = shield is not None or planner is not None
+    for k in ("margin", "v_sv", "v_lambda", "damage") + (("shield_nominal", "action_dev") if has_model else ()):
         arr[k] = np.where(valid, arr[k], np.nan).astype(np.float32)
     arr["damage_terms"] = np.where(valid[..., None], arr["damage_terms"], np.nan).astype(np.float32)
-    if shield is not None:
+    if has_model:
         arr["shield_pred_err"] = np.where(valid[..., None], arr["shield_pred_err"], np.nan).astype(np.float32)
     arr["reward"] = np.where(valid[..., None], arr["reward"], np.nan).astype(np.float32)
     for k in keys_f:
@@ -391,6 +446,13 @@ def main(cfg):
                           "ladder_context": cfg.shield.ladder_context}
         print(f"[eval] shield: future-ref chunk vs ref_joint_pos_ obs, max abs err {meta['shield']['ref_chunk_max_err']}",
               flush=True)
+    if planner is not None:
+        meta["mppi_m4"] = {"mppi": planner.c, "heads_meta": {k: v for k, v in p_heads.meta.items() if k != "val"},
+                           "switched": "expert_sv_mppi_m4: the planner acts from the value alarm on",
+                           "shield_nominal": "expert_sv_mppi_m4: score_mc of the bc chunk",
+                           "shield_pred_err": "expert_sv_mppi_m4: 1-step error of the M4 dynamics model on the executed action",
+                           "action_dev": "expert_sv_mppi_m4: RMS (executed action - bc action), action units",
+                           "ladder_context": cfg.shield.ladder_context}
     out = os.path.join(out_dir, "rollouts.npz")
     np.savez_compressed(out, **arr, **per_ep, **ev, dt=np.float32(dt), joint_names=np.array(robot.joint_names),
                         ladder_names=np.array(list(ladder.cfg.rigid_objects.keys())),

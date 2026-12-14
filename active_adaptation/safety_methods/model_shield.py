@@ -189,23 +189,66 @@ HEADS = ("v_mc", "d_hat", "v_dmg")
 
 
 class StateHeads:
-    """heads.pt of train_model_heads.py: {name: MLP} on head_features."""
+    """heads.pt of train_model_heads.py (v_mc, d_hat, v_dmg) or train_m4_heads.py (v_mc, bc): {name: MLP} on
+    head_features. Scalar heads return [...], vector heads (bc) [..., out_dim]."""
 
     def __init__(self, path: str, device):
         sd = torch.load(path, map_location="cpu", weights_only=False)
+        self.names = tuple(sd.get("heads", HEADS))
+        self.out_dims = {k: int(sd.get("out_dims", {}).get(k, 1)) for k in self.names}
         self.nets = {}
-        for k in HEADS:
-            net = MLP(int(sd["in_dim"]), 1, list(sd["hidden"]))
+        for k in self.names:
+            net = MLP(int(sd["in_dim"]), self.out_dims[k], list(sd["hidden"]))
             net.load_state_dict(sd[k])
             self.nets[k] = net.to(device).eval()
         self.gamma = float(sd["gamma"])
-        self.out_scale = {k: float(sd["out_scale"][k]) for k in HEADS}
+        self.out_scale = {k: float(sd["out_scale"][k]) for k in self.names}
         self.thresholds = sd.get("thresholds", {})
+        self.action = sd.get("action")          # train_m4_heads: joint_ids / scaling / default_joint_pos of the bc head
         self.path = path
-        self.meta = {k: sd[k] for k in ("dynamics_path", "gamma", "thresholds", "val") if k in sd}
+        self.meta = {k: sd[k] for k in ("dynamics_path", "gamma", "thresholds", "val", "checks") if k in sd}
+
+    def has(self, name):
+        return name in self.nets
 
     def __call__(self, name, f):
-        return self.nets[name](f).squeeze(-1) * self.out_scale[name]
+        y = self.nets[name](f) * self.out_scale[name]
+        return y.squeeze(-1) if self.out_dims[name] == 1 else y
+
+
+class BCPolicy:
+    """SimDist's base policy pi_theta on the model state (train_m4_heads.py `bc`): M4's hold-pose offset y from the
+    state-history features; absolute action a = (q - q_default) / action_scaling + y."""
+
+    def __init__(self, heads: StateHeads, dyn: "Dynamics"):
+        assert heads.has("bc") and heads.action is not None, f"{heads.path} has no bc head"
+        dev = dyn.sa_mean.device
+        self.heads, self.dyn = heads, dyn
+        self.jid = torch.as_tensor(heads.action["joint_ids"], device=dev)
+        self.scale = torch.as_tensor(heads.action["scaling"], device=dev, dtype=torch.float32)
+        self.q_def = torch.as_tensor(heads.action["default_joint_pos"], device=dev, dtype=torch.float32)[self.jid]
+
+    def act(self, s_hist, a_hist, ctx_n):
+        """s_hist [B, H, S] (s_{t-H+1..t}), a_hist [B, H, A] (a_{t-H..t-1}) -> a_t [B, A]."""
+        dyn = self.dyn
+        S_buf = torch.cat([s_hist[:, :1], s_hist], 1)                    # s_{t-H} is not used by the features
+        f = head_features(dyn, S_buf, a_hist, ctx_n)[:, -1]
+        y = self.heads("bc", f)
+        q = s_hist[:, -1, dyn.sl["joint_pos"]][:, self.jid]
+        return (q - self.q_def) / self.scale + y
+
+    def rollout(self, s_hist, a_hist, ctx_n, K):
+        """The base policy rolled through the dynamics model: -> states [B, H + K, S] (s_{t-H+1} .. s_{t+K}),
+        actions [B, H + K, A] (a_{t-H} .. a_{t+K-1}); the chunk is actions[:, H:]."""
+        H = self.dyn.H
+        S_l = [s_hist[:, i] for i in range(H)]
+        A_l = [a_hist[:, i] for i in range(H)]
+        for _ in range(K):
+            s_w, a_w = torch.stack(S_l[-H:], 1), torch.stack(A_l[-H:], 1)
+            a = self.act(s_w, a_w, ctx_n)
+            A_l.append(a)
+            S_l.append(self.dyn.step(s_w, torch.stack(A_l[-H:], 1), ctx_n))
+        return torch.stack(S_l, 1), torch.stack(A_l, 1)
 
 
 # ---------------------------------------------------------------------------------------------------- scoring
@@ -228,10 +271,13 @@ class Scorer:
         f = head_features(dyn, S_buf, A_buf, ctx_n)                      # features of s_{t+1..t+K}  [B, K, F]
         v_mc = self.heads("v_mc", f[:, -1])
         score_mc = torch.minimum((-l).min(-1).values, -v_mc)
-        d = self.heads("d_hat", f).clamp_min(0)                          # [B, K]
-        v_d = self.heads("v_dmg", f[:, -1]).clamp_min(0)
-        disc = self.gamma ** torch.arange(K, device=acts.device, dtype=acts.dtype)
-        cost_d = (d * disc).sum(-1) + self.gamma ** K * v_d
+        if self.heads.has("d_hat"):
+            d = self.heads("d_hat", f).clamp_min(0)                      # [B, K]
+            v_d = self.heads("v_dmg", f[:, -1]).clamp_min(0)
+            disc = self.gamma ** torch.arange(K, device=acts.device, dtype=acts.dtype)
+            cost_d = (d * disc).sum(-1) + self.gamma ** K * v_d
+        else:                                                            # M4 heads: margin score only (kind 0)
+            cost_d = torch.zeros_like(score_mc)
         dev = ((acts - nominal) ** 2).mean((1, 2))
         score = torch.where(kind == 0, score_mc, -cost_d) - lam * dev
         return score, {"score_mc": score_mc, "cost_dmg": cost_d, "dev": dev, "l_max": l.max(-1).values, "v_mc": v_mc,
@@ -341,3 +387,47 @@ class MPPIShield:
             std = _std.clamp_min(float(c["min_std"]))
         self.mean[ids] = mean
         return mean[:, 0]
+
+
+class MPPIPlanner(MPPIShield):
+    """Full-control MPPI (SimDist: plan every step) for the envs in `mask`, warm-started by the base policy
+    (BCPolicy rolled through the model). Score = min(min_k -margin(s^_k), -V(s^_K)) - lam_dev * mean (a - a_bc)^2
+    (Scorer kind 0 on the M4 heads). Used after the expert's value alarm (eval_methods expert_sv_mppi_m4)."""
+
+    def __init__(self, dyn: Dynamics, heads: StateHeads, fk: TorchFK, num_envs: int, device, cfg: Dict = None,
+                 seed: int = 0):
+        super().__init__(dyn, heads, fk, num_envs, device, cfg, seed)
+        self.bc = BCPolicy(heads, dyn)
+        self.a_hist = torch.zeros(num_envs, dyn.H, dyn.A, device=device)   # a_{t-H} .. a_{t-1}
+
+    def push_action(self, a: torch.Tensor):
+        super().push_action(a)
+        self.a_hist = torch.cat([self.a_hist[:, 1:], a[:, None]], 1)
+
+    def ready(self) -> torch.Tensor:
+        return self.n_hist >= self.dyn.H + 1     # H states and H actions before s_t (bc features)
+
+    @torch.no_grad()
+    def plan(self, ctx: torch.Tensor, mask: torch.Tensor, lam: float = None):
+        """ctx [N, C] raw ladder context. Returns (action [N, A], bc first action [N, A], bc chunk score [N]);
+        rows outside `mask` are zero / NaN."""
+        N, A = self.N, self.dyn.A
+        lam = float(self.c["lam_dev"]) if lam is None else float(lam)
+        out_a = torch.zeros(N, A, device=self.dev)
+        bc_a = torch.zeros(N, A, device=self.dev)
+        bc_sc = torch.full((N,), float("nan"), device=self.dev)
+        idx = mask.nonzero().squeeze(-1)
+        self.active[~mask] = False
+        for c0 in range(0, len(idx), int(self.c["chunk_envs"])):
+            ids = idx[c0:c0 + int(self.c["chunk_envs"])]
+            ctx_n = self.dyn.norm_ctx(ctx[ids])
+            _, A_bc = self.bc.rollout(self.s_hist[ids], self.a_hist[ids], ctx_n, self.K)
+            nominal = A_bc[:, self.dyn.H:]
+            kind = torch.zeros(len(ids), dtype=torch.long, device=self.dev)
+            lam_i = torch.full((len(ids),), lam, device=self.dev)
+            sc, parts = self.evaluate(ids, ctx_n, nominal, kind, torch.zeros_like(lam_i), nominal)
+            bc_sc[ids] = parts["score_mc"]
+            bc_a[ids] = nominal[:, 0]
+            out_a[ids] = self._mppi(ids, ctx_n, nominal, kind, lam_i)
+            self.active[ids] = True
+        return out_a, bc_a, bc_sc

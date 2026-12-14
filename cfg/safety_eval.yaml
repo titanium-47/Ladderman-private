@@ -26,6 +26,12 @@ shield:
   ladder_context: initial       # initial: the ladder as at the episode start; current: the ladder now
   dmg_threshold: null           # null: the calibrated heads.pt thresholds.dmg
   mppi: {}                      # overrides of model_shield.MPPIShield.DEFAULTS (SimDist quadruped params, init_std 0.5)
+# expert_sv_mppi_m4 (simdist.md "M4 SimDist model"): full-control MPPI on M4 after the value_sv alarm; dynamics model
+# (train_dynamics_m4.py) and heads (train_m4_heads.py: v_mc + bc) trained on the M4 SimDist dataset
+mppi_m4:
+  dynamics: null
+  heads: null
+  mppi: {}                      # overrides of MPPIShield.DEFAULTS (lam_dev = the weight of the deviation from the bc chunk)
 # every env ends its episodes like safety_training: 1 s after the first ground contact (ground_contact_timeout),
 # with the expert's tracking terminations off; the clip end truncates
 safety_termination: true

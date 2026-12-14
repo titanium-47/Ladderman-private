@@ -1,0 +1,35 @@
+# scripts/safety_methods/collect_m4_dataset.py: SimDist-scale dataset of the M4 safety policy (safety_training env,
+# every episode reset from a state of the expert dataset). Decisions: simdist.md, "M4 SimDist model".
+defaults:
+  - record
+  - _self_
+
+hydra:
+  run:
+    dir: ${out_dir}/hydra/${now:%Y-%m-%d_%H-%M-%S}
+
+expert_dir: outputs/teachers/paper12/incl57.0_sp0.25
+eval_env: safety_training
+dataset_dir: ???           # the expert dataset (collect_dataset.py): reset states + pre-reset history + ladder context
+m4_checkpoint: outputs/safety_methods/incl57.0_sp0.25/m4_sac_hj/v2/latest_b.pt
+out_dir: ???
+shards: 10                 # SimDist quadruped: 4096 envs x 25000 steps (~100M transitions)
+shard_steps: 2500
+seed: 0
+max_episode_steps: 250     # M4's training horizon (train_sac.py)
+min_history: 9
+min_remaining: 40
+noise:                     # SimDist data: Gaussian action noise in bursts of U[1, 50] steps, clean stretches U[25, 500]
+  burst: [1, 50]
+  clean: [25, 500]
+  sigma: [0.05, 0.5]       # per burst, U[lo, hi] action units (SimDist does not give its bounds)
+task:
+  num_envs: 4096
+
+wandb:
+  project: ladderman
+  entity: null
+  group: safety_methods
+  mode: online
+  name: null
+  tags: [safety_methods, simdist]

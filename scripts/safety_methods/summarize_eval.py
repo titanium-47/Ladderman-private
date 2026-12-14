@@ -35,15 +35,17 @@ LABELS = {"m1": "M1\ndamage PPO", "m2": "M2\nDOHJ-mix PPO", "m4": "M4\nHJ SAC", 
           "expert_lambda_m4": "expert → M4\n(λ-reach value)", "expert": "expert\n(reference)",
           # model-based shields (simdist.md)
           "shield_mc": "shield: margin\n+ V_MC", "shield_mc_dev": "shield: margin\n+ V_MC + dev.",
-          "shield_dmg": "shield: damage\n+ V_dmg", "shield_dmg_dev": "shield: damage\n+ V_dmg + dev."}
+          "shield_dmg": "shield: damage\n+ V_dmg", "shield_dmg_dev": "shield: damage\n+ V_dmg + dev.",
+          "expert_sv_mppi_m4": "expert → MPPI on M4\n(MC value)"}
 SHORT = {"m1": "M1", "m2": "M2", "m4": "M4", "expert_sv_m4": "exp→M4\nMC", "expert_lambda_m4": "exp→M4\nλ",
          "expert": "expert", "shield_mc": "sh. MC", "shield_mc_dev": "sh. MC\n+dev", "shield_dmg": "sh. dmg",
-         "shield_dmg_dev": "sh. dmg\n+dev"}
+         "shield_dmg_dev": "sh. dmg\n+dev", "expert_sv_mppi_m4": "exp→MPPI\nM4"}
 # categorical slots 1-5 of the dataviz reference palette in fixed order; the reference baseline in neutral grey
 COLORS = {"m1": "#257de0", "m2": "#f47230", "m4": "#00b894", "expert_sv_m4": "#f2a600", "expert_lambda_m4": "#ee7fac",
           "expert": "#9a9a9a",
           # shields: slots 1-4 again (they are plotted without M1-M4)
-          "shield_mc": "#257de0", "shield_mc_dev": "#f47230", "shield_dmg": "#00b894", "shield_dmg_dev": "#f2a600"}
+          "shield_mc": "#257de0", "shield_mc_dev": "#f47230", "shield_dmg": "#00b894", "shield_dmg_dev": "#f2a600",
+          "expert_sv_mppi_m4": "#ee7fac"}
 STATS = {
     "fall_rate": ("fall rate (%)", "episodes with a ground contact (ground_contact_margin > 0)"),
     "time_to_fall": ("time to fall (s)", "episode start → first ground contact, episodes that fell"),
@@ -580,7 +582,7 @@ def shield_diagnostics(root, envs):
         if "shield_pred_err" not in d.files:
             continue
         dt, mid = float(d["dt"]), d["method_id"]
-        ms = [m for m in d["methods"] if str(m).startswith("shield_")]
+        ms = [m for m in d["methods"] if str(m).startswith("shield_") or str(m) == "expert_sv_mppi_m4"]
         methods = methods or ms
         for m in ms:
             s = mid == list(d["methods"]).index(m)
@@ -667,7 +669,7 @@ def main():
         methods = methods or list(trk[(tenvs[0], "_meta")]["methods"])
         plot_tracking(a.root, trk, methods, tenvs)
         plot_progress(a.root, progress_metrics(a.root, tenvs), methods, tenvs)
-    if methods and any(str(m).startswith("shield_") for m in methods):
+    if methods and any(str(m).startswith("shield_") or str(m) == "expert_sv_mppi_m4" for m in methods):
         shield_diagnostics(a.root, list(dict.fromkeys((envs or []) + tenvs)))
 
 

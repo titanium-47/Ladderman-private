@@ -257,3 +257,117 @@ It is lowest for `shield_mc_dev` (2–6×), whose actions stay closest to the ex
   score "safe" in the model do not transfer to the sim.
   SimDist adapts its dynamics model online with real-world prediction losses; nothing here adapts.
 
+
+---
+
+# M4 SimDist model: dataset, dynamics, safety value, BC head (request 2026-12-13, second part)
+
+## Request
+Collect a SimDist-size dataset for the fine-tuned M4 safety policy only, in the safety training env. Train a dynamics
+model and a safety value function on it, using Monte Carlo margin labels as in lambda-reachability. These should be
+usable to run SimDist, and any SimDist components that are missing should be flagged.
+
+**Intended deployment (user):**
+1. The incl57.0_sp0.25 expert runs with no planning.
+2. The expert's value function (`values/value_sv.pt`) says when a state will fail.
+3. Control then switches to MPPI on top of M4, using the safety value trained on M4.
+
+## Decisions made by the user
+| # | Question | Decision |
+|---|---|---|
+| 1 | Data diversity | **M4 + SimDist noise bursts.** Only the final M4 policy (`m4_sac_hj/v2/latest_b.pt`, the eval checkpoint). Gaussian action noise in bursts of U[1, 50] steps, separated by clean stretches of U[25, 500] steps. No checkpoint mixing. |
+| 2 | MC labels on noisy data | **Split at noise onsets.** Segments end at pushes, noise-burst onsets and episode ends. Only clean frames are labelled, so V is the value of M4 itself. |
+| 3 | Dynamics model | **The current MLP + a multi-step loss**, plus the 1-step baseline for comparison. |
+| 4 | Extra SimDist components | **A BC base-policy head** (SimDist's π_θ, the MPPI warm start). |
+| 5 | Where episodes start | **M4 from every reset.** The resets are exact states of the expert dataset in safety_training (`safety_methods/dataset/incl57.0_sp0.25`), the same distribution the first dynamics model was trained on. |
+| 6 | Deployment wiring | **`expert_sv_mppi_m4` in eval_methods.py + a smoke test.** The full eval comes later. |
+
+## Implementation (my defaults)
+
+**Collection** (`scripts/safety_methods/collect_m4_dataset.py`, `cfg/safety_collect_m4.yaml`):
+- Resets use `SafetyResetEnv` + `reset_candidates` (reset_env.py), exactly as M4's SAC training did: `min_history` 9,
+  `min_remaining` 40, ladder geometry from the dataset.
+- Episodes end on the env's termination (1 s after ground contact, so falls are in the data) or after 250 steps
+  (5 s, M4's training horizon).
+- Action: a = (q − q_def)/scale + y_M4 + ε.
+  - ε ~ N(0, σ²) during a burst, with σ ~ U[0.05, 0.5] action units per burst. SimDist gives no bounds, so this
+    range is my choice.
+  - The burst and clean timers are per env and run across resets.
+  - With SimDist's intervals the expected noisy fraction is only 25.5 / (25.5 + 262.5) ≈ 9%. SimDist's 44% corrupted
+    share is mostly its sub-optimal checkpoints (p = 0.5), which are not used here, so the noise is the only source of
+    diversity.
+  - To get more noise, shorten `noise.clean`. Clean stretches also bound the look-ahead of the MC labels (decision 2),
+    so they can't be made very short without losing value labels.
+- Size: 4096 envs × 25,000 steps = 102.4M transitions (SimDist quadruped, appendix D), in 10 time-major shards of
+  2,500 steps. A shard is resumable as a unit.
+- Stored per frame:
+  - the model state (f32), the applied action (f32) and M4's noise-free y (`y_clean`, f16);
+  - `noisy`, `sigma`, `margin`, `reward`, `push_in_step`, `ep_t`, `episode`, `terminated`, `truncated`;
+  - `src_t`, `src_n`: the reset frame in the expert dataset.
+- Not stored per frame: the ladder context and the pre-reset history. Both are looked up from the expert dataset
+  (`model_data.py`).
+
+**Loader** (`active_adaptation/safety_methods/model_data.py`):
+- Episodes start at ep_t == 0 and have global ids.
+- Each episode gets:
+  - a 5-frame prefix: the expert's states and applied actions just before the reset frame;
+  - the ladder context of the reset frame, i.e. the initial ladder.
+- A window that reaches back past the reset uses the prefix, so the first steps of an M4 episode have the expert's
+  history, as at the deployment hand-off.
+- The exact-reset check (recorded reset state vs the expert dataset state) is printed at load time.
+
+**Dynamics** (`scripts/safety_methods/train_dynamics_m4.py`, same checkpoint format as `train_dynamics.py`):
+- Two runs:
+  - `dyn_k0`: the 1-step loss.
+  - `dyn_k25`: a 25-step open-loop rollout with the recorded actions and gradients through the rollout. The loss is
+    mean_k mean_d ((ŝ_{t+k+1} − s_{t+k+1}) / (δσ_d (k+1)))², where δσ is the delta std. Its k = 0 term is exactly the
+    1-step loss.
+- Training: windows without a push or an episode end, 50k steps × 4096, AdamW 3e-4, cosine schedule.
+- The checkpoint kept is the one with the lowest 25-step error (state error / state std) on val.
+- Val reports:
+  - the 1-step error;
+  - the 25-step error on all windows, on hand-off windows (ep_t < 5) and on clean / noisy windows.
+- The heads are trained on whichever run has the lower 25-step error on hand-off windows (`m4models` stage).
+
+**Heads** (`scripts/safety_methods/train_m4_heads.py` → `heads.pt`, loaded by `model_shield.StateHeads`):
+- Input: the same state-history features as the shield heads, with the expert prefix before the reset.
+- `v_mc`:
+  - MSE on max_{k≥t} ℓ(s_k) within segments (push / noise onset / episode end), class-balanced batches.
+  - Labelled frames: clean frames only. A safe label needs ≥ 50 steps of look-ahead (1 s); otherwise the segment must
+    end in a termination.
+- `bc`: MSE on `y_clean` over all frames. It is recorded on noisy frames too, which gives DART-like coverage of
+  off-policy states.
+- Checks: FK margin vs the recorded margin; fall warning on terminated val episodes; BC rolled through the model for
+  25 steps vs the recorded clean M4 trajectory.
+
+**Deployment** (`eval_methods.py` method `expert_sv_mppi_m4`, cfg `mppi_m4.{dynamics, heads, mppi}`):
+- The expert runs until the `value_sv` alarm, using the same switch logic as `expert_sv_m4`.
+- From then on, `model_shield.MPPIPlanner` acts every step:
+  - SimDist quadruped params, init_std 0.5.
+  - Warm start: the BC head rolled through the M4 dynamics model, plus 22 noised copies (std 0.05).
+  - Score: min(min_k −ℓ(ŝ_k), −V_M4(ŝ_25)) − 0.1 · mean (a − a_bc)².
+  - The ladder context is the initial ladder.
+- Recorded: `switch_step`, `shield_nominal` (the BC chunk's score), `shield_pred_err` (the M4 model's 1-step error on
+  the executed action) and `action_dev` (RMS vs the BC action).
+
+**Hyak stages** (`scripts/hyak/safety_methods.sh`): `m4data` (collection) and `m4models` (both dynamics runs, then the
+heads). Persisted to `outputs/safety_methods/incl57.0_sp0.25/m4_simdist/v1/`.
+
+## SimDist components still missing (flagged)
+1. **Online dynamics finetuning.** SimDist's adaptation step updates only f_θ on prediction loss from data in the
+   target environment. This is the core of the paper and is not built. Without it, MPPI plans against a model that
+   never sees the eval perturbations: rung removal, shaky rungs, friction drop.
+2. **Latent encoder + transformer dynamics.** SimDist encodes observations into a 64-d latent and predicts all T
+   future latents in one pass, with cross-attention from history tokens to the action sequence. Here an explicit-state
+   MLP (5-step history) is rolled autoregressively, with a multi-step loss in its place.
+3. **Joint training on predicted trajectories.** SimDist trains its reward, value and BC heads together with the
+   dynamics on the model's predicted latents. Here the heads are trained on real states only, so they can be
+   miscalibrated on model rollouts.
+4. **Value target and reward.** SimDist regresses the expert's PPO critic V^e plus a learned dense reward. Here the
+   value is an MC reach-avoid label on the ground-contact margin, and the "reward" is the margin computed exactly by FK.
+   There is no learned reward.
+5. **Sub-optimal checkpoint mixing.** SimDist resets with p = 0.5 into checkpoints from its training run. Here there
+   is none (your choice). M4 snapshots 250M–1250M exist on Hyak if wanted.
+6. **Domain randomization (partial).** The expert's DR covers body mass, materials (friction), COM and joint offsets.
+   It has no joint stiffness / damping / joint friction randomization (SimDist Table IV).
+7. **Perception.** SimDist's height-map CNN has no counterpart; the ladder poses are a fixed context vector.
